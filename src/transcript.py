@@ -1,102 +1,115 @@
-"""Transcript data model and formatting utilities."""
+"""A finished transcript, and the ways to write it down."""
 
+import re
 from dataclasses import dataclass, field
+
+UNKNOWN = "unknown"
+
+# How often the readable version marks the time
+MARKER_SECONDS = 15 * 60
 
 
 @dataclass
 class Segment:
-    """A single transcription segment."""
+    """A stretch of speech by one person."""
 
     text: str
     start: float
     end: float
     speaker_id: str
-    type: str = "transcription"
 
 
 @dataclass
 class Transcript:
-    """Holds the full transcription result and speaker mapping."""
-
     segments: list[Segment] = field(default_factory=list)
-    full_text: str = ""
     speaker_map: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def from_api_response(cls, response: dict) -> "Transcript":
-        """Parse a Mistral API response (or stitched result) into a Transcript."""
-        segments = []
-        for seg in response.get("segments", []):
-            segments.append(
-                Segment(
-                    text=seg.get("text", "").strip(),
-                    start=seg.get("start", 0.0),
-                    end=seg.get("end", 0.0),
-                    speaker_id=seg.get("speaker_id", "unknown"),
-                    type=seg.get("type", "transcription"),
-                )
+    def from_segments(cls, raw: list[dict]) -> "Transcript":
+        segments = sorted((
+            Segment(
+                text=(s.get("text") or "").strip(),
+                start=s.get("start") or 0.0,
+                end=s.get("end") or 0.0,
+                speaker_id=s.get("speaker_id") or UNKNOWN,
             )
-        transcript = cls(
-            segments=segments,
-            full_text=response.get("text", ""),
-        )
-        # Initialize speaker_map with all detected speaker IDs
-        for seg in segments:
-            if seg.speaker_id not in transcript.speaker_map:
-                transcript.speaker_map[seg.speaker_id] = _display_name(
-                    seg.speaker_id
-                )
-        return transcript
+            for s in raw if (s.get("text") or "").strip()
+        ), key=lambda s: s.start)
+        names = {s.speaker_id: _display_name(s.speaker_id) for s in segments}
+        return cls(segments=segments, speaker_map=names)
+
+    def as_dicts(self) -> list[dict]:
+        return [vars(s).copy() for s in self.segments]
 
     def get_speaker_ids(self) -> list[str]:
-        """Return sorted list of unique speaker IDs."""
-        return sorted(self.speaker_map.keys())
+        """Speaker IDs, with speaker_10 after speaker_9."""
+        def order(sid):
+            return [int(p) if p.isdigit() else p.casefold()
+                    for p in re.split(r"(\d+)", sid)]
+        return sorted(self.speaker_map, key=order)
 
     def get_display_name(self, speaker_id: str) -> str:
-        """Return the mapped display name for a speaker ID."""
-        return self.speaker_map.get(speaker_id, _display_name(speaker_id))
+        return self.speaker_map.get(speaker_id) or _display_name(speaker_id)
 
     def set_display_name(self, speaker_id: str, name: str):
-        """Update the display name for a speaker ID."""
         self.speaker_map[speaker_id] = name
 
-    def format_timestamp(self, seconds: float) -> str:
-        """Format seconds as [HH:MM:SS]."""
-        total = int(seconds)
-        h = total // 3600
-        m = (total % 3600) // 60
-        s = total % 60
-        return f"[{h:02d}:{m:02d}:{s:02d}]"
+    def names(self) -> list[str]:
+        """Everyone's name once, even if two labels were given the same one."""
+        return list(dict.fromkeys(
+            self.get_display_name(s) for s in self.get_speaker_ids()))
+
+    # ── Writing it out ────────────────────────────────────────────────
 
     def format_transcript(self) -> str:
-        """Format the transcript with timestamps and speaker names."""
-        lines = []
-        for seg in self.segments:
-            if seg.type not in ("transcription", "transcription_segment"):
-                continue
-            ts = self.format_timestamp(seg.start)
-            name = self.get_display_name(seg.speaker_id)
-            lines.append(f"{ts} {name}: {seg.text}")
-        return "\n".join(lines)
+        """Every segment on its own timed line."""
+        return "\n".join(
+            f"[{_clock(s.start)}] {self.get_display_name(s.speaker_id)}: {s.text}"
+            for s in self.segments)
 
     def format_export(self, original_filename: str, export_date: str) -> str:
-        """Format for file export with header."""
-        speaker_names = []
-        for sid in self.get_speaker_ids():
-            speaker_names.append(self.get_display_name(sid))
-
-        header = (
+        return (
             f"TRANSCRIPT: {original_filename}\n"
             f"Date: {export_date}\n"
-            f"Speakers: {', '.join(speaker_names)}\n"
-            f"\n---\n\n"
+            f"Speakers: {', '.join(self.names())}\n"
+            f"\n---\n\n" + self.format_transcript() + "\n"
         )
-        return header + self.format_transcript() + "\n"
+
+    def format_readable(self, title: str) -> str:
+        """Markdown for reading: whole turns, with the time now and then."""
+        blocks, marker = [], -1
+        speaker, words = None, []
+
+        def finish():
+            if words:
+                blocks.append(f"**{speaker}:** {' '.join(words)}")
+                words.clear()
+
+        for s in self.segments:
+            quarter = int(s.start // MARKER_SECONDS)
+            name = self.get_display_name(s.speaker_id)
+            if quarter != marker:
+                finish()
+                marker = quarter
+                h, rest = divmod(quarter * MARKER_SECONDS, 3600)
+                blocks.append(f"### [{h}:{rest // 60:02d}:00]")
+            elif name != speaker:
+                finish()
+            speaker = name
+            words.append(s.text)
+        finish()
+        head = f"# {title}\n\n**Speakers:** {', '.join(self.names())}\n\n---\n\n"
+        return head + "\n\n".join(blocks) + "\n"
+
+
+def _clock(seconds: float) -> str:
+    total = int(seconds)
+    return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
 
 
 def _display_name(speaker_id: str) -> str:
-    """Convert a speaker_id like 'speaker_1' into 'Speaker 1'."""
-    parts = speaker_id.split("_")
-    if len(parts) == 2 and parts[0].lower() == "speaker":
-        return f"Speaker {parts[1]}"
-    return speaker_id.replace("_", " ").title()
+    """'speaker_1' becomes 'Speaker 1'; a real name is left alone."""
+    if speaker_id == UNKNOWN:
+        return "Unknown"
+    m = re.fullmatch(r"speaker_(\d+)", speaker_id)
+    return f"Speaker {m.group(1)}" if m else speaker_id

@@ -1,34 +1,26 @@
-"""Background worker for transcription tasks."""
+"""Runs a transcription without freezing the window."""
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from .api_client import TranscriptionError, transcribe_file
-from .chunker import (
-    cleanup_chunks,
-    needs_chunking,
-    split_audio,
-    stitch_segments,
-)
-from .transcript import Transcript
+from . import job, voices
+from .api_client import Cancelled, TranscriptionError
+from .audio import AudioError
 
 
 class TranscriptionWorker(QThread):
-    """Runs transcription in a background thread.
-
-    Signals:
-        progress(str): Status message updates.
-        finished(Transcript): Emitted on successful completion.
-        error(str): Emitted on failure with an error message.
-    """
-
+    # Not called "finished": QThread has a signal by that name which fires
+    # when the thread has really stopped, and hiding it let the window throw
+    # the thread away while it was still running.
     progress = pyqtSignal(str)
-    finished = pyqtSignal(object)  # Transcript
-    error = pyqtSignal(str)
+    done = pyqtSignal(object)     # Transcript
+    error = pyqtSignal(str, int)  # message, HTTP status (0 if none)
+    stopped = pyqtSignal()
 
-    def __init__(self, file_path: str, api_key: str):
-        super().__init__()
+    def __init__(self, file_path: str, api_key: str, group_name: str = "", parent=None):
+        super().__init__(parent)
         self.file_path = file_path
         self.api_key = api_key
+        self.group_name = group_name
         self._cancelled = False
 
     def cancel(self):
@@ -36,56 +28,17 @@ class TranscriptionWorker(QThread):
 
     def run(self):
         try:
-            self._do_transcription()
+            group = voices.load_group(self.group_name) if self.group_name else None
+            transcript = job.run(
+                self.file_path, self.api_key, group,
+                progress=self.progress.emit, cancelled=lambda: self._cancelled)
+        except Cancelled:
+            self.stopped.emit()
         except TranscriptionError as e:
-            self.error.emit(str(e))
+            self.error.emit(str(e), e.status_code or 0)
+        except (AudioError, OSError, ValueError) as e:
+            self.error.emit(str(e), 0)
         except Exception as e:
-            self.error.emit(f"Unexpected error: {e}")
-
-    def _do_transcription(self):
-        if needs_chunking(self.file_path):
-            self._transcribe_chunked()
+            self.error.emit(f"Something unexpected went wrong: {type(e).__name__}: {e}", 0)
         else:
-            self._transcribe_single()
-
-    def _transcribe_single(self):
-        self.progress.emit("Transcribing audio...")
-        result = transcribe_file(self.file_path, self.api_key)
-        if self._cancelled:
-            return
-        transcript = Transcript.from_api_response(result)
-        self.finished.emit(transcript)
-
-    def _transcribe_chunked(self):
-        self.progress.emit("File exceeds 100 MB — splitting into chunks...")
-
-        def on_split_progress(msg):
-            self.progress.emit(msg)
-
-        chunk_paths = split_audio(self.file_path, progress_callback=on_split_progress)
-
-        if self._cancelled:
-            cleanup_chunks(chunk_paths)
-            return
-
-        total = len(chunk_paths)
-        self.progress.emit(f"Split into {total} chunks. Starting transcription...")
-
-        chunk_results = []
-        try:
-            for i, chunk_path in enumerate(chunk_paths, 1):
-                if self._cancelled:
-                    break
-                self.progress.emit(f"Transcribing chunk {i} of {total}...")
-                result = transcribe_file(chunk_path, self.api_key)
-                chunk_results.append(result)
-        finally:
-            cleanup_chunks(chunk_paths)
-
-        if self._cancelled:
-            return
-
-        self.progress.emit("Stitching chunks together...")
-        combined = stitch_segments(chunk_results)
-        transcript = Transcript.from_api_response(combined)
-        self.finished.emit(transcript)
+            self.done.emit(transcript)

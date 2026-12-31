@@ -1,200 +1,132 @@
 #!/usr/bin/env python3
-"""Command-line interface for NeoTranscribe.
+"""NeoTranscribe from the command line.
 
-Usage:
-    python cli.py <audio_file> [--output <output_file>] [--key <api_key>]
+    python cli.py episode.mp3
+    python cli.py episode.mp3 --voices "My Podcast" --readable
+    python cli.py episode.mp3 --add-voice "My Podcast" Alice 1:23 1:33
 
-If no output file is specified, saves to <audio_file>_transcript.txt
-If no API key is provided, reads MISTRAL_API_KEY from environment or ~/.openclaw/.env
+A long recording is sent in half-hour pieces, each saved as it comes back.
+If something fails partway, run the same command again: it carries on from
+there and doesn't pay for the finished pieces twice.
 """
 
 import argparse
-import os
+import json
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
-from src.api_client import TranscriptionError, transcribe_file
-from src.transcript import Transcript
+from src import audio, job, voices
+from src.api_client import MODEL, Cancelled, TranscriptionError
+from src.config import get_api_key, voices_dir
 
 
-def transcribe_with_retry(path: str, api_key: str, max_retries: int = 6) -> dict:
-    """Call transcribe_file, waiting and retrying on rate limits (HTTP 429)."""
-    delay = 30
-    for attempt in range(max_retries + 1):
-        try:
-            return transcribe_file(path, api_key)
-        except TranscriptionError as e:
-            if e.status_code != 429 or attempt == max_retries:
-                raise
-            print(
-                f"\n  Rate limited — waiting {delay}s before retrying "
-                f"({attempt + 1}/{max_retries})...",
-                flush=True,
-            )
-            time.sleep(delay)
-            delay = min(delay * 2, 300)
-
-# Lazy import chunker — requires pydub + ffmpeg which may not be available
-_chunker = None
-
-def _get_chunker():
-    global _chunker
-    if _chunker is None:
-        try:
-            from src import chunker
-            _chunker = chunker
-        except ImportError:
-            return None
-    return _chunker
-
-def needs_chunking(path: str) -> bool:
-    c = _get_chunker()
-    if c is None:
-        # Can't chunk without pydub — check size and warn
-        size = os.path.getsize(path)
-        if size > 100 * 1024 * 1024:
-            print(
-                f"WARNING: File is {size / 1024 / 1024:.0f} MB and chunking is unavailable "
-                f"(pydub/ffmpeg not installed). Sending as single request — may timeout.",
-                file=sys.stderr,
-            )
-        return False
-    return c.needs_chunking(path)
+def parse_time(text: str) -> float:
+    """Read 83, 1:23 or 0:01:23 as seconds."""
+    try:
+        seconds = 0.0
+        for part in text.split(":"):
+            seconds = seconds * 60 + float(part)
+        return seconds
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' isn't a time like 1:23") from None
 
 
-def load_api_key() -> str | None:
-    """Try to load API key from environment or .env file."""
-    key = os.environ.get("MISTRAL_API_KEY")
-    if key:
-        return key
-
-    env_path = os.path.expanduser("~/.openclaw/.env")
-    if os.path.exists(env_path):
-        with open(env_path) as f:
-            for line in f:
-                if line.startswith("MISTRAL_API_KEY="):
-                    return line.strip().split("=", 1)[1]
-    return None
+def unused(path: Path) -> Path:
+    """A path nothing is at yet: 'x.txt', then 'x (2).txt'."""
+    candidate, n = path, 2
+    while candidate.exists():
+        candidate, n = path.with_name(f"{path.stem} ({n}){path.suffix}"), n + 1
+    return candidate
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Transcribe audio files using Mistral Voxtral with speaker diarization."
-    )
-    parser.add_argument("audio_file", help="Path to the audio file to transcribe")
-    parser.add_argument(
-        "-o", "--output", help="Output file path (default: <input>_transcript.txt)"
-    )
-    parser.add_argument(
-        "-k", "--key", help="Mistral API key (default: from env or ~/.openclaw/.env)"
-    )
-    parser.add_argument(
-        "--json", action="store_true", help="Also save raw JSON response"
-    )
-    args = parser.parse_args()
+        description="Transcribe audio with speaker labels, using Mistral Voxtral.")
+    parser.add_argument("audio_file", help="the recording")
+    parser.add_argument("-o", "--output",
+                        help="where to write it (default: beside the recording)")
+    parser.add_argument("-k", "--key",
+                        help="Mistral API key (default: MISTRAL_API_KEY, or the saved one)")
+    parser.add_argument("--voices", metavar="GROUP", default="",
+                        help="label speakers using the clips in voices/GROUP")
+    parser.add_argument("--readable", action="store_true",
+                        help="write Markdown with whole turns and a time marker every "
+                             "15 minutes, instead of one timed line per sentence")
+    parser.add_argument("--json", action="store_true",
+                        help="also save the segments as JSON")
+    parser.add_argument("--model", default=MODEL, help=f"(default: {MODEL})")
+    parser.add_argument("--add-voice", nargs=4, metavar=("GROUP", "NAME", "START", "END"),
+                        help="don't transcribe; save this stretch as someone's voice clip")
+    return parser
 
-    # Validate input
-    audio_path = args.audio_file
-    if not os.path.exists(audio_path):
-        print(f"Error: File not found: {audio_path}", file=sys.stderr)
-        sys.exit(1)
 
-    # Get API key
-    api_key = args.key or load_api_key()
-    if not api_key:
-        print(
-            "Error: No API key found. Provide --key, set MISTRAL_API_KEY env var, "
-            "or add it to ~/.openclaw/.env",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+def add_voice(recording: str, group: str, name: str, start: str, end: str) -> int:
+    piece = audio.Piece(parse_time(start), parse_time(end))
+    if not 3 <= piece.end - piece.start <= 15:
+        print("A voice clip has to be between 3 and 15 seconds.", file=sys.stderr)
+        return 1
+    group, name = voices.safe_name(group), voices.safe_name(name)
+    if not group or not name:
+        print("The group and the person both need a name.", file=sys.stderr)
+        return 1
+    target = voices_dir() / group / f"{name}.wav"
+    if target.exists():
+        print(f"There's already a clip at {target}. Move it first.", file=sys.stderr)
+        return 1
+    clip = voices.cut_clip(recording, piece)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(clip)
+    print(f"Saved {target}")
+    return 0
 
-    # Set up output path
-    stem = Path(audio_path).stem
-    output_path = args.output or f"{stem}_transcript.txt"
 
-    print(f"Input:  {audio_path} ({_format_size(os.path.getsize(audio_path))})")
-    print(f"Output: {output_path}")
-    print()
-
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    path = Path(args.audio_file)
+    if not path.is_file():
+        print(f"There's no file at {path}", file=sys.stderr)
+        return 1
     try:
-        if needs_chunking(audio_path):
-            result = _transcribe_chunked(audio_path, api_key)
-        else:
-            print("Transcribing...")
-            result = transcribe_with_retry(audio_path, api_key)
-            print("Done.")
-    except TranscriptionError as e:
-        print(f"\nTranscription error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except KeyboardInterrupt:
-        print("\nCancelled.")
-        sys.exit(130)
+        if args.add_voice:
+            return add_voice(str(path), *args.add_voice)
+        key = args.key or get_api_key()
+        if not key:
+            print("No API key. Use --key, set MISTRAL_API_KEY, or save one in the app.",
+                  file=sys.stderr)
+            return 1
+        group = voices.load_group(args.voices) if args.voices else None
+        transcript = job.run(
+            str(path), key, group, model=args.model,
+            progress=lambda message: print(message, flush=True))
+    except (TranscriptionError, audio.AudioError, ValueError,
+            argparse.ArgumentTypeError) as e:
+        print(f"\n{e}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, Cancelled):
+        print("\nStopped. Run the same command to carry on.", file=sys.stderr)
+        return 130
 
-    # Save raw JSON if requested
+    if args.output:
+        output = Path(args.output)
+    else:
+        suffix = ".md" if args.readable else ".txt"
+        output = unused(path.with_name(f"{path.stem}_transcript{suffix}"))
+    if args.readable:
+        content = transcript.format_readable(path.stem)
+    else:
+        content = transcript.format_export(
+            path.name, datetime.now().strftime("%Y-%m-%d %H:%M"))
+    output.write_text(content, encoding="utf-8")
+    print(f"\nSaved {output}")
     if args.json:
-        import json
-
-        json_path = f"{stem}_transcript.json"
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(result, f, indent=2)
-        print(f"Raw JSON saved to: {json_path}")
-
-    # Build transcript and export
-    transcript = Transcript.from_api_response(result)
-    export_date = datetime.now().strftime("%Y-%m-%d %H:%M")
-    content = transcript.format_export(Path(audio_path).name, export_date)
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(content)
-
-    # Summary
-    speakers = transcript.get_speaker_ids()
-    segments = len(transcript.segments)
-    print()
-    print(f"Transcript saved to: {output_path}")
-    print(f"Speakers detected:   {len(speakers)} ({', '.join(speakers)})")
-    print(f"Segments:            {segments}")
-
-
-def _transcribe_chunked(audio_path: str, api_key: str) -> dict:
-    """Handle chunked transcription with progress output."""
-    c = _get_chunker()
-    if c is None:
-        raise TranscriptionError("Chunking requires pydub and ffmpeg. Install them or use a smaller file.")
-
-    size_mb = os.path.getsize(audio_path) / (1024 * 1024)
-    print(f"File is {size_mb:.0f} MB — splitting into chunks...")
-
-    chunk_paths = c.split_audio(audio_path, progress_callback=lambda msg: print(f"  {msg}"))
-    total = len(chunk_paths)
-    print(f"Split into {total} chunks.\n")
-
-    chunk_results = []
-    chunk_durations = []
-    try:
-        for i, chunk_path in enumerate(chunk_paths, 1):
-            print(f"Transcribing chunk {i}/{total}...", end=" ", flush=True)
-            result = transcribe_with_retry(chunk_path, api_key)
-            chunk_results.append(result)
-            chunk_durations.append(c.get_duration_s(chunk_path))
-            print("done.")
-    finally:
-        c.cleanup_chunks(chunk_paths)
-
-    print("\nStitching chunks together...")
-    return c.stitch_segments(chunk_results, chunk_durations)
-
-
-def _format_size(size_bytes: int) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if size_bytes < 1024:
-            return f"{size_bytes:.1f} {unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.1f} TB"
+        beside = output.with_suffix(".json")
+        beside.write_text(json.dumps(transcript.as_dicts(), indent=2, ensure_ascii=False),
+                          encoding="utf-8")
+        print(f"Saved {beside}")
+    print(f"{len(transcript.segments)} segments, speakers: {', '.join(transcript.names())}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

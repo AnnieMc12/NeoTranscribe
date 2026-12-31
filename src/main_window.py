@@ -1,161 +1,151 @@
-"""Main application window for NeoTranscribe."""
+"""The NeoTranscribe window."""
 
 import os
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent
+from PyQt6.QtCore import Qt, QTimer, QUrl
+from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
-    QStatusBar,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from .config import get_api_key, set_api_key
+from . import voices
+from .audio import SUPPORTED_EXTENSIONS, AudioError
+from .config import get_api_key, load_config, output_dir, save_config, set_api_key, voices_dir
 from .transcript import Transcript
 from .worker import TranscriptionWorker
 
-ACCEPTED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
+AUDIO_FILTER = (
+    "Audio files (" + " ".join(f"*{e}" for e in sorted(SUPPORTED_EXTENSIONS))
+    + ");;All files (*)"
+)
+FORMATS = "Supported: MP3, WAV, M4A, FLAC, OGG"
+
+# Wrong key, or no credit: every other file in a queue would fail the same way
+STOP_THE_QUEUE = {401, 402}
+
+
+def _button_style(color: str, hover: str) -> str:
+    return (
+        f"QPushButton {{ background-color: {color}; color: white; padding: 6px 20px;"
+        " border-radius: 4px; font-weight: bold; }"
+        "QPushButton:disabled { background-color: #ccc; color: #888; }"
+        f"QPushButton:hover:!disabled {{ background-color: {hover}; }}"
+    )
+
+
+def _size(path: str) -> str:
+    size = float(os.path.getsize(path))
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def unused(path: Path) -> Path:
+    """A path nothing is at yet: 'x.txt', then 'x (2).txt'."""
+    candidate, n = path, 2
+    while candidate.exists():
+        candidate, n = path.with_name(f"{path.stem} ({n}){path.suffix}"), n + 1
+    return candidate
 
 
 class DropZone(QLabel):
-    """A label that accepts drag-and-drop of audio files."""
+    """Takes audio files dragged onto it."""
 
-    file_dropped = None  # Set by parent
-
-    def __init__(self, parent=None):
+    def __init__(self, on_files, parent=None):
         super().__init__(parent)
+        self._on_files = on_files
         self.setAcceptDrops(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumHeight(100)
+        self.setMinimumHeight(90)
         self.setFrameShape(QFrame.Shape.StyledPanel)
+        self._paint("#aaa", "#666", "#fafafa")
+
+    def _paint(self, border: str, text: str, background: str):
         self.setStyleSheet(
-            "QLabel {"
-            "  border: 2px dashed #aaa;"
-            "  border-radius: 8px;"
-            "  padding: 20px;"
-            "  color: #666;"
-            "  background-color: #fafafa;"
-            "}"
-        )
-        self._set_default_text()
+            f"QLabel {{ border: 2px dashed {border}; border-radius: 8px; padding: 16px;"
+            f" color: {text}; background-color: {background}; }}")
 
-    def _set_default_text(self):
-        self.setText(
-            "Drag and drop an audio file here\n\n"
-            "Supported: MP3, WAV, M4A, FLAC, OGG"
-        )
+    @staticmethod
+    def _audio_files(mime) -> list[str]:
+        return [u.toLocalFile() for u in mime.urls()
+                if Path(u.toLocalFile()).suffix.lower() in SUPPORTED_EXTENSIONS]
 
-    def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasUrls():
-            urls = event.mimeData().urls()
-            if urls and self._is_valid_file(urls[0].toLocalFile()):
-                event.acceptProposedAction()
-                self.setStyleSheet(
-                    "QLabel {"
-                    "  border: 2px dashed #4a90d9;"
-                    "  border-radius: 8px;"
-                    "  padding: 20px;"
-                    "  color: #4a90d9;"
-                    "  background-color: #e8f0fe;"
-                    "}"
-                )
+    def dragEnterEvent(self, event):
+        if self._audio_files(event.mimeData()):
+            event.acceptProposedAction()
+            self._paint("#4a90d9", "#4a90d9", "#e8f0fe")
 
     def dragLeaveEvent(self, event):
-        self.setStyleSheet(
-            "QLabel {"
-            "  border: 2px dashed #aaa;"
-            "  border-radius: 8px;"
-            "  padding: 20px;"
-            "  color: #666;"
-            "  background-color: #fafafa;"
-            "}"
-        )
+        self._paint("#aaa", "#666", "#fafafa")
 
-    def dropEvent(self, event: QDropEvent):
-        self.setStyleSheet(
-            "QLabel {"
-            "  border: 2px dashed #aaa;"
-            "  border-radius: 8px;"
-            "  padding: 20px;"
-            "  color: #666;"
-            "  background-color: #fafafa;"
-            "}"
-        )
-        urls = event.mimeData().urls()
-        if urls:
-            file_path = urls[0].toLocalFile()
-            if self._is_valid_file(file_path) and self.file_dropped:
-                self.file_dropped(file_path)
-
-    def _is_valid_file(self, path: str) -> bool:
-        return Path(path).suffix.lower() in ACCEPTED_EXTENSIONS
+    def dropEvent(self, event):
+        self._paint("#aaa", "#666", "#fafafa")
+        files = self._audio_files(event.mimeData())
+        if files:
+            self._on_files(files)
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("NeoTranscribe")
-        self.resize(800, 600)
+        self.resize(820, 700)
 
         self._selected_file: str | None = None
+        self._transcribed_file: str | None = None
         self._transcript: Transcript | None = None
-        self._worker: TranscriptionWorker | None = None
         self._speaker_inputs: dict[str, QLineEdit] = {}
+        self._worker: TranscriptionWorker | None = None
+        self._closing = False
+
+        self._queue: list[str] = []
+        self._queue_at = -1          # which file is running; -1 when none is
+        self._queue_failed: list[str] = []
+        self._queue_saved = 0
+        self._next = None            # what to do once the thread has ended
 
         self._build_menu()
         self._build_ui()
-        self._build_status_bar()
-
-        # Check API key on startup
+        self._refresh_voices()
+        self._set_status("Ready")
+        self._update_controls()
         if not get_api_key():
-            # Use a timer so the window renders first
-            from PyQt6.QtCore import QTimer
-
             QTimer.singleShot(300, self._prompt_api_key)
 
-    # ── Menu ──────────────────────────────────────────────────────────
+    # ── Building the window ───────────────────────────────────────────
 
     def _build_menu(self):
-        menu_bar = self.menuBar()
-        settings_menu = menu_bar.addMenu("&Settings")
-
-        api_key_action = QAction("Set API &Key...", self)
-        api_key_action.triggered.connect(self._prompt_api_key)
-        settings_menu.addAction(api_key_action)
-
-    def _prompt_api_key(self):
-        from PyQt6.QtWidgets import QInputDialog
-
-        current = get_api_key()
-        # Mask the current key for display
-        display = current[:8] + "..." if len(current) > 8 else current
-        key, ok = QInputDialog.getText(
-            self,
-            "Mistral API Key",
-            "Enter your Mistral API key:"
-            + (f"\n\nCurrent: {display}" if current else ""),
-            QLineEdit.EchoMode.Normal,
-            "" if current else "",
-        )
-        if ok and key.strip():
-            set_api_key(key.strip())
-            self._set_status("API key saved.")
-
-    # ── Main UI ───────────────────────────────────────────────────────
+        settings = self.menuBar().addMenu("&Settings")
+        for label, action in (
+            ("Set API &Key...", self._prompt_api_key),
+            ("Open &Voices Folder", lambda: self._open_folder(voices_dir())),
+            ("Open &Output Folder", lambda: self._open_folder(output_dir())),
+        ):
+            item = QAction(label, self)
+            item.triggered.connect(lambda _=False, run=action: run())
+            settings.addAction(item)
 
     def _build_ui(self):
         central = QWidget()
@@ -164,259 +154,397 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
         layout.setContentsMargins(12, 12, 12, 12)
 
-        # ── File Input Section ──
-        file_group = QGroupBox("Audio File")
-        file_layout = QVBoxLayout(file_group)
+        # Options
+        options = QHBoxLayout()
+        options.addWidget(QLabel("Voices:"))
+        self._voices_box = QComboBox()
+        self._voices_box.setMinimumWidth(220)
+        self._voices_box.setToolTip(
+            "Label speakers by name, using clips saved from an earlier recording.")
+        self._voices_box.activated.connect(self._voices_chosen)
+        options.addWidget(self._voices_box)
+        options.addStretch()
+        self._queue_mode = QCheckBox("Do several files")
+        self._queue_mode.setToolTip(
+            "Transcribe a list of files one after another, saving each to the Output folder.")
+        self._queue_mode.toggled.connect(self._mode_changed)
+        options.addWidget(self._queue_mode)
+        layout.addLayout(options)
 
-        self._drop_zone = DropZone()
-        self._drop_zone.file_dropped = self._on_file_selected
-        file_layout.addWidget(self._drop_zone)
-
-        btn_row = QHBoxLayout()
+        # File
+        self._drop_zone = DropZone(self._files_given)
+        layout.addWidget(self._drop_zone)
+        row = QHBoxLayout()
         self._browse_btn = QPushButton("Browse...")
-        self._browse_btn.clicked.connect(self._browse_file)
-        btn_row.addWidget(self._browse_btn)
+        self._browse_btn.clicked.connect(self._browse)
+        row.addWidget(self._browse_btn)
+        self._file_label = QLabel("")
+        row.addWidget(self._file_label, 1)
+        self._cancel_btn = QPushButton("Cancel")
+        self._cancel_btn.clicked.connect(self._cancel)
+        row.addWidget(self._cancel_btn)
+        self._start_btn = QPushButton("Transcribe")
+        self._start_btn.setStyleSheet(_button_style("#4a90d9", "#357abd"))
+        self._start_btn.clicked.connect(self._start)
+        row.addWidget(self._start_btn)
+        layout.addLayout(row)
 
-        self._file_info_label = QLabel("")
-        btn_row.addWidget(self._file_info_label, 1)
+        # Queue
+        self._queue_group = QGroupBox("Files to do")
+        queue_layout = QVBoxLayout(self._queue_group)
+        self._queue_list = QListWidget()
+        self._queue_list.setMaximumHeight(130)
+        queue_layout.addWidget(self._queue_list)
+        queue_row = QHBoxLayout()
+        self._queue_progress = QProgressBar()
+        queue_row.addWidget(self._queue_progress, 1)
+        self._clear_btn = QPushButton("Clear")
+        self._clear_btn.clicked.connect(self._clear_queue)
+        queue_row.addWidget(self._clear_btn)
+        queue_layout.addLayout(queue_row)
+        self._queue_group.setVisible(False)
+        layout.addWidget(self._queue_group)
 
-        self._transcribe_btn = QPushButton("Transcribe")
-        self._transcribe_btn.setEnabled(False)
-        self._transcribe_btn.setStyleSheet(
-            "QPushButton {"
-            "  background-color: #4a90d9;"
-            "  color: white;"
-            "  padding: 6px 20px;"
-            "  border-radius: 4px;"
-            "  font-weight: bold;"
-            "}"
-            "QPushButton:disabled {"
-            "  background-color: #ccc;"
-            "  color: #888;"
-            "}"
-            "QPushButton:hover:!disabled {"
-            "  background-color: #357abd;"
-            "}"
-        )
-        self._transcribe_btn.clicked.connect(self._start_transcription)
-        btn_row.addWidget(self._transcribe_btn)
+        # Transcript
+        self._view = QTextEdit()
+        self._view.setReadOnly(True)
+        self._view.setPlaceholderText("The transcript will appear here.")
+        self._view.setStyleSheet(
+            "QTextEdit { font-family: Consolas, 'Courier New', monospace; font-size: 10pt; }")
+        layout.addWidget(self._view, 1)
 
-        file_layout.addLayout(btn_row)
-        layout.addWidget(file_group)
-
-        # ── Transcript Preview ──
-        preview_group = QGroupBox("Transcript")
-        preview_layout = QVBoxLayout(preview_group)
-
-        self._transcript_view = QTextEdit()
-        self._transcript_view.setReadOnly(True)
-        self._transcript_view.setPlaceholderText(
-            "Transcript will appear here after transcription..."
-        )
-        self._transcript_view.setStyleSheet(
-            "QTextEdit { font-family: 'Consolas', 'Courier New', monospace; font-size: 10pt; }"
-        )
-        preview_layout.addWidget(self._transcript_view)
-
-        layout.addWidget(preview_group, 1)  # stretch
-
-        # ── Speaker Mapping ──
-        self._speaker_group = QGroupBox("Speaker Mapping")
-        self._speaker_layout = QVBoxLayout(self._speaker_group)
-
-        self._speaker_scroll = QScrollArea()
-        self._speaker_scroll.setWidgetResizable(True)
-        self._speaker_scroll_content = QWidget()
-        self._speaker_grid = QGridLayout(self._speaker_scroll_content)
-        self._speaker_scroll.setWidget(self._speaker_scroll_content)
-        self._speaker_layout.addWidget(self._speaker_scroll)
-
-        speaker_btn_row = QHBoxLayout()
-        self._apply_names_btn = QPushButton("Apply Names")
-        self._apply_names_btn.clicked.connect(self._apply_speaker_names)
-        speaker_btn_row.addStretch()
-        speaker_btn_row.addWidget(self._apply_names_btn)
-        self._speaker_layout.addLayout(speaker_btn_row)
-
+        # Speakers
+        self._speaker_group = QGroupBox("Who's who")
+        speaker_layout = QVBoxLayout(self._speaker_group)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(150)
+        inner = QWidget()
+        self._speaker_grid = QGridLayout(inner)
+        scroll.setWidget(inner)
+        speaker_layout.addWidget(scroll)
+        speaker_row = QHBoxLayout()
+        speaker_row.addStretch()
+        self._remember_btn = QPushButton("Remember These Voices...")
+        self._remember_btn.setToolTip(
+            "Save a short clip of each person, so the next recording labels them by name.")
+        self._remember_btn.clicked.connect(self._remember_voices)
+        speaker_row.addWidget(self._remember_btn)
+        apply_btn = QPushButton("Apply Names")
+        apply_btn.clicked.connect(self._apply_names)
+        speaker_row.addWidget(apply_btn)
+        speaker_layout.addLayout(speaker_row)
         self._speaker_group.setVisible(False)
         layout.addWidget(self._speaker_group)
 
-        # ── Export ──
+        # Export
         export_row = QHBoxLayout()
         export_row.addStretch()
-        self._export_btn = QPushButton("Export Transcript")
-        self._export_btn.setEnabled(False)
-        self._export_btn.setStyleSheet(
-            "QPushButton {"
-            "  padding: 6px 20px;"
-            "  border-radius: 4px;"
-            "}"
-        )
-        self._export_btn.clicked.connect(self._export_transcript)
+        self._export_btn = QPushButton("Export Transcript...")
+        self._export_btn.clicked.connect(self._export)
         export_row.addWidget(self._export_btn)
         layout.addLayout(export_row)
+        self._mode_changed(False)
 
-    # ── Status Bar ────────────────────────────────────────────────────
-
-    def _build_status_bar(self):
-        self._status_bar = QStatusBar()
-        self.setStatusBar(self._status_bar)
-        self._set_status("Ready")
+    def _update_controls(self):
+        """Set every control from the state the window is in."""
+        busy = self._worker is not None
+        several = self._queue_mode.isChecked()
+        ready = bool(self._queue) if several else self._selected_file is not None
+        self._start_btn.setEnabled(ready and not busy)
+        self._start_btn.setText(
+            f"Transcribe {len(self._queue)} Files" if several and len(self._queue) > 1
+            else "Transcribe")
+        self._cancel_btn.setVisible(busy)
+        for widget in (self._browse_btn, self._drop_zone, self._queue_mode,
+                       self._voices_box, self._clear_btn):
+            widget.setEnabled(not busy)
+        self._queue_group.setVisible(several)
+        self._file_label.setVisible(not several)
+        has_result = self._transcript is not None and not busy and not several
+        self._export_btn.setEnabled(has_result)
+        self._speaker_group.setVisible(has_result and bool(self._speaker_inputs))
 
     def _set_status(self, text: str):
-        self._status_bar.showMessage(text)
-
-    # ── File Selection ────────────────────────────────────────────────
-
-    def _browse_file(self):
-        filter_str = "Audio Files (*.mp3 *.wav *.m4a *.flac *.ogg);;All Files (*)"
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Audio File", "", filter_str
-        )
-        if path:
-            self._on_file_selected(path)
-
-    def _on_file_selected(self, path: str):
-        self._selected_file = path
-        name = Path(path).name
-        size = os.path.getsize(path)
-        size_str = self._format_size(size)
-        self._file_info_label.setText(f"{name} ({size_str})")
-        self._drop_zone.setText(f"Selected: {name}")
-        self._transcribe_btn.setEnabled(True)
-        self._set_status(f"File selected: {name}")
+        self.statusBar().showMessage(text)
 
     @staticmethod
-    def _format_size(size_bytes: int) -> str:
-        for unit in ("B", "KB", "MB", "GB"):
-            if size_bytes < 1024:
-                return f"{size_bytes:.1f} {unit}"
-            size_bytes /= 1024
-        return f"{size_bytes:.1f} TB"
+    def _open_folder(folder: Path):
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
-    # ── Transcription ─────────────────────────────────────────────────
+    # ── API key ───────────────────────────────────────────────────────
 
-    def _start_transcription(self):
-        api_key = get_api_key()
-        if not api_key:
-            self._prompt_api_key()
-            api_key = get_api_key()
-            if not api_key:
-                return
+    def _prompt_api_key(self) -> bool:
+        current = get_api_key()
+        hint = f"\n\nThe saved key ends in ...{current[-4:]}" if len(current) > 8 else ""
+        key, ok = QInputDialog.getText(
+            self, "Mistral API key", "Paste your Mistral API key:" + hint,
+            QLineEdit.EchoMode.Password)
+        if ok and key.strip():
+            set_api_key(key.strip())
+            self._set_status("API key saved.")
+        return bool(get_api_key())
 
-        if not self._selected_file:
+    # ── Voices ────────────────────────────────────────────────────────
+
+    def _refresh_voices(self, choose: str | None = None):
+        wanted = choose if choose is not None else load_config().get("voices", "")
+        self._voices_box.clear()
+        self._voices_box.addItem("None: label them Speaker 1, 2, 3", "")
+        for name in voices.list_groups():
+            self._voices_box.addItem(name, name)
+        self._voices_box.setCurrentIndex(max(0, self._voices_box.findData(wanted)))
+
+    def _voices_chosen(self, _index: int):
+        config = load_config()
+        config["voices"] = self._voices_box.currentData() or ""
+        save_config(config)
+
+    def _remember_voices(self):
+        self._apply_names()
+        generic = {f"Speaker {n}" for n in range(1, 100)} | {"Unknown"}
+        names = {
+            sid: self._transcript.get_display_name(sid)
+            for sid in self._transcript.get_speaker_ids()
+            if self._transcript.get_display_name(sid) not in generic
+        }
+        if not names:
+            QMessageBox.information(
+                self, "Name them first",
+                "Type in who each speaker is, then this can save what they sound like.")
             return
+        group, ok = QInputDialog.getItem(
+            self, "Remember these voices", "Save them for which show or group?",
+            voices.list_groups(), 0, True)
+        if not ok or not group.strip():
+            return
+        try:
+            saved, skipped = voices.remember(
+                self._transcribed_file, self._transcript.as_dicts(), names, group)
+        except (AudioError, OSError, ValueError) as e:
+            QMessageBox.warning(self, "Couldn't save the voices", str(e))
+            return
+        group = voices.safe_name(group)
+        self._refresh_voices(group)
+        self._voices_chosen(0)
+        text = f"Saved to '{group}': {', '.join(saved) or 'nobody new'}."
+        if skipped:
+            text += ("\n\nLeft out, because they're already saved or never talk long "
+                     f"enough for a clean clip: {', '.join(skipped)}.")
+        QMessageBox.information(self, "Voices", text)
 
-        # Disable controls during transcription
-        self._transcribe_btn.setEnabled(False)
-        self._browse_btn.setEnabled(False)
-        self._export_btn.setEnabled(False)
-        self._speaker_group.setVisible(False)
-        self._transcript_view.clear()
+    # ── Choosing files ────────────────────────────────────────────────
 
-        self._set_status("Transcribing...")
+    def _mode_changed(self, several: bool):
+        self._drop_zone.setText(
+            f"Drop {'audio files' if several else 'an audio file'} here\n\n{FORMATS}")
+        self._update_controls()
 
-        self._worker = TranscriptionWorker(self._selected_file, api_key)
-        self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_transcription_done)
-        self._worker.error.connect(self._on_transcription_error)
-        self._worker.start()
+    def _browse(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Choose audio", "", AUDIO_FILTER)
+        if paths:
+            self._files_given(paths)
+
+    def _files_given(self, paths: list[str]):
+        if self._worker is not None:
+            return
+        if len(paths) > 1 and not self._queue_mode.isChecked():
+            self._queue_mode.setChecked(True)
+        if self._queue_mode.isChecked():
+            if self._queue_failed or self._queue_progress.value():
+                self._clear_queue()     # the last batch is finished with
+            for path in paths:
+                if path not in self._queue:
+                    self._queue.append(path)
+                    self._queue_list.addItem(Path(path).name)
+            self._set_status(f"{len(self._queue)} file(s) to do")
+        else:
+            self._selected_file = paths[0]
+            self._file_label.setText(f"{Path(paths[0]).name}  ({_size(paths[0])})")
+        self._update_controls()
+
+    def _clear_queue(self):
+        self._queue.clear()
+        self._queue_failed.clear()
+        self._queue_list.clear()
+        self._queue_progress.setValue(0)
+        self._update_controls()
+
+    # ── Transcribing ──────────────────────────────────────────────────
+
+    def _start(self):
+        if self._worker is not None or not (get_api_key() or self._prompt_api_key()):
+            return
+        if self._queue_mode.isChecked():
+            self._queue_failed.clear()
+            self._queue_saved = 0
+            self._queue_progress.setMaximum(len(self._queue))
+            self._queue_progress.setValue(0)
+            for i, path in enumerate(self._queue):
+                self._queue_list.item(i).setText(Path(path).name)
+            self._queue_at = 0
+            self._run(self._queue[0])
+        else:
+            self._transcript = None
+            self._view.clear()
+            self._run(self._selected_file)
+
+    def _run(self, path: str):
+        worker = TranscriptionWorker(
+            path, get_api_key(), self._voices_box.currentData() or "", self)
+        worker.progress.connect(self._on_progress)
+        worker.done.connect(self._on_done)
+        worker.error.connect(self._on_error)
+        worker.stopped.connect(self._on_stopped)
+        # Only once the thread has really ended is it safe to let go of
+        worker.finished.connect(self._on_thread_ended)
+        self._worker = worker
+        self._next = None
+        self._update_controls()
+        worker.start()
+
+    def _cancel(self):
+        if self._worker is not None:
+            self._worker.cancel()
+            self._cancel_btn.setEnabled(False)
+            self._set_status("Stopping once the current request is done...")
 
     def _on_progress(self, message: str):
+        if self._queue_at >= 0:
+            message = f"[{self._queue_at + 1}/{len(self._queue)}] {message}"
         self._set_status(message)
 
-    def _on_transcription_done(self, transcript: Transcript):
-        self._transcript = transcript
+    def _on_done(self, transcript: Transcript):
+        path = self._worker.file_path
+        self._view.setPlainText(transcript.format_transcript())
+        if self._queue_at < 0:
+            self._transcript, self._transcribed_file = transcript, path
+            self._show_speakers()
+            self._set_status("Done.")
+            return
+        try:
+            folder = output_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            target = unused(folder / f"{Path(path).stem}_transcript.txt")
+            target.write_text(self._as_text(transcript, path), encoding="utf-8")
+        except OSError as e:
+            self._mark_queue(f"couldn't be saved: {e}", failed=True)
+        else:
+            self._mark_queue("done")
+            self._queue_saved += 1
+        self._advance_queue()
+
+    def _on_error(self, message: str, status: int):
+        if self._queue_at < 0:
+            self._set_status("That didn't work.")
+            self._next = lambda: QMessageBox.critical(self, "Couldn't transcribe", message)
+            return
+        self._mark_queue(message, failed=True)
+        if status in STOP_THE_QUEUE:
+            self._end_queue()
+            self._next = lambda: QMessageBox.critical(self, "Stopped the queue", message)
+        else:
+            self._advance_queue()
+
+    def _on_stopped(self):
+        if self._queue_at >= 0:
+            self._mark_queue("cancelled", failed=True)
+            self._end_queue()
+        self._set_status("Stopped. Start it again to carry on where it left off.")
+
+    def _on_thread_ended(self):
+        self._worker.deleteLater()
         self._worker = None
+        self._cancel_btn.setEnabled(True)
+        after, self._next = self._next, None
+        self._update_controls()
+        if self._closing:
+            self.close()
+        elif after:
+            after()
 
-        # Show transcript
-        self._transcript_view.setPlainText(transcript.format_transcript())
+    # ── Queue ─────────────────────────────────────────────────────────
 
-        # Build speaker mapping UI
-        self._build_speaker_mapping(transcript)
+    def _mark_queue(self, note: str, failed: bool = False):
+        name = Path(self._queue[self._queue_at]).name
+        self._queue_list.item(self._queue_at).setText(f"{name}  ({note})")
+        if failed:
+            self._queue_failed.append(name)
 
-        # Re-enable controls
-        self._transcribe_btn.setEnabled(True)
-        self._browse_btn.setEnabled(True)
-        self._export_btn.setEnabled(True)
-        self._set_status("Transcription complete.")
+    def _advance_queue(self):
+        self._queue_at += 1
+        self._queue_progress.setValue(self._queue_at)
+        if self._queue_at < len(self._queue):
+            self._next = lambda: self._run(self._queue[self._queue_at])
+        else:
+            self._end_queue()
 
-    def _on_transcription_error(self, message: str):
-        self._worker = None
-        self._transcribe_btn.setEnabled(True)
-        self._browse_btn.setEnabled(True)
-        self._set_status("Error")
-        QMessageBox.critical(self, "Transcription Error", message)
+    def _end_queue(self):
+        self._queue_at = -1
+        text = f"{self._queue_saved} of {len(self._queue)} saved to {output_dir()}"
+        if self._queue_failed:
+            text += f". Didn't work: {', '.join(self._queue_failed)}"
+        self._set_status(text)
 
-    # ── Speaker Mapping ───────────────────────────────────────────────
+    # ── Speakers and export ───────────────────────────────────────────
 
-    def _build_speaker_mapping(self, transcript: Transcript):
-        # Clear existing widgets from grid
+    def _show_speakers(self):
         while self._speaker_grid.count():
-            item = self._speaker_grid.takeAt(0)
-            widget = item.widget()
+            widget = self._speaker_grid.takeAt(0).widget()
             if widget:
                 widget.deleteLater()
-
         self._speaker_inputs.clear()
-        speaker_ids = transcript.get_speaker_ids()
+        for row, sid in enumerate(self._transcript.get_speaker_ids()):
+            name = self._transcript.get_display_name(sid)
+            box = QLineEdit(name)
+            box.returnPressed.connect(self._apply_names)
+            self._speaker_grid.addWidget(QLabel(f"{name}:"), row, 0)
+            self._speaker_grid.addWidget(box, row, 1)
+            self._speaker_inputs[sid] = box
 
-        if not speaker_ids:
-            self._speaker_group.setVisible(False)
-            return
+    def _apply_names(self):
+        for sid, box in self._speaker_inputs.items():
+            if box.text().strip():
+                self._transcript.set_display_name(sid, box.text().strip())
+        self._view.setPlainText(self._transcript.format_transcript())
+        self._set_status("Names updated.")
 
-        for row, sid in enumerate(speaker_ids):
-            label = QLabel(f"{transcript.get_display_name(sid)}:")
-            label.setMinimumWidth(100)
-            self._speaker_grid.addWidget(label, row, 0)
+    @staticmethod
+    def _as_text(transcript: Transcript, path: str) -> str:
+        return transcript.format_export(
+            Path(path).name, datetime.now().strftime("%Y-%m-%d %H:%M"))
 
-            line_edit = QLineEdit()
-            line_edit.setPlaceholderText("Enter real name...")
-            line_edit.setText(transcript.get_display_name(sid))
-            self._speaker_grid.addWidget(line_edit, row, 1)
-            self._speaker_inputs[sid] = line_edit
-
-        self._speaker_group.setVisible(True)
-
-    def _apply_speaker_names(self):
-        if not self._transcript:
-            return
-
-        for sid, line_edit in self._speaker_inputs.items():
-            name = line_edit.text().strip()
-            if name:
-                self._transcript.set_display_name(sid, name)
-
-        # Refresh the transcript view
-        self._transcript_view.setPlainText(self._transcript.format_transcript())
-        self._set_status("Speaker names updated.")
-
-    # ── Export ─────────────────────────────────────────────────────────
-
-    def _export_transcript(self):
-        if not self._transcript or not self._selected_file:
-            return
-
-        original_name = Path(self._selected_file).stem
-        default_name = f"{original_name}_transcript.txt"
-
+    def _export(self):
+        stem = Path(self._transcribed_file).stem
         path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Transcript",
-            default_name,
-            "Text Files (*.txt);;All Files (*)",
-        )
+            self, "Export transcript", f"{stem}_transcript.txt",
+            "Timed lines (*.txt);;For reading (*.md)")
         if not path:
             return
-
-        export_date = datetime.now().strftime("%Y-%m-%d %H:%M")
-        content = self._transcript.format_export(
-            Path(self._selected_file).name, export_date
-        )
-
+        text = (self._transcript.format_readable(stem) if path.lower().endswith(".md")
+                else self._as_text(self._transcript, self._transcribed_file))
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
-            self._set_status(f"Exported to {Path(path).name}")
+            Path(path).write_text(text, encoding="utf-8")
         except OSError as e:
-            QMessageBox.critical(self, "Export Error", f"Could not save file:\n{e}")
+            QMessageBox.critical(self, "Couldn't save it", str(e))
+        else:
+            self._set_status(f"Saved {Path(path).name}")
+
+    # ── Closing ───────────────────────────────────────────────────────
+
+    def closeEvent(self, event):
+        if self._worker is None:
+            event.accept()
+            return
+        if self._closing:
+            # Asked twice: don't make them wait for Mistral to answer
+            self._worker.terminate()
+            self._worker.wait(2000)
+            event.accept()
+            return
+        # Finished pieces are already saved; let the thread wind down
+        self._closing = True
+        self._cancel()
+        self._set_status("Closing once the current request is done. Close again to quit now.")
+        event.ignore()

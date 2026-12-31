@@ -1,8 +1,4 @@
-"""Persistent configuration management.
-
-Stores settings in the user's AppData directory on Windows,
-or ~/.config/voxtral-transcriber on other platforms.
-"""
+"""Settings, and where things live on disk."""
 
 import json
 import os
@@ -10,51 +6,61 @@ import sys
 from pathlib import Path
 
 APP_NAME = "NeoTranscribe"
-CONFIG_FILENAME = "config.json"
+OLD_APP_NAME = "VoxtralTranscriber"   # what the app was called until Aug 2026
 
 
-def _get_config_dir() -> Path:
-    """Return the platform-appropriate config directory."""
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA")
-        if base:
-            return Path(base) / APP_NAME
-    # Fallback for non-Windows or missing APPDATA
-    return Path.home() / ".config" / APP_NAME.lower()
+def app_dir() -> Path:
+    """The folder the app itself is in."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
 
 
-def _get_config_path() -> Path:
-    config_dir = _get_config_dir()
-    config_dir.mkdir(parents=True, exist_ok=True)
-    return config_dir / CONFIG_FILENAME
+def output_dir() -> Path:
+    return app_dir() / "Output"
+
+
+def voices_dir() -> Path:
+    return app_dir() / "voices"
+
+
+def _config_dir(name: str = APP_NAME) -> Path:
+    if sys.platform == "win32" and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"]) / name
+    old_style = {APP_NAME: "neotranscribe", OLD_APP_NAME: "voxtral-transcriber"}
+    return Path.home() / ".config" / old_style[name]
+
+
+def jobs_dir() -> Path:
+    """Finished pieces of each recording, so nothing is ever paid for twice."""
+    return _config_dir() / "jobs"
 
 
 def load_config() -> dict:
-    """Load config from disk. Returns empty dict if no config exists."""
-    path = _get_config_path()
-    if not path.exists():
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
+    """Read the settings; fall back to the ones saved under the old name."""
+    for name in (APP_NAME, OLD_APP_NAME):
+        try:
+            with open(_config_dir(name) / "config.json", encoding="utf-8") as f:
+                config = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(config, dict):
+            return config
+    return {}
 
 
-def save_config(config: dict):
-    """Save config dict to disk."""
-    path = _get_config_path()
-    with open(path, "w", encoding="utf-8") as f:
+def save_config(config: dict) -> None:
+    folder = _config_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / "config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
 
 
 def get_api_key() -> str:
-    """Return the stored API key, or empty string if not set."""
-    return load_config().get("api_key", "")
+    return os.environ.get("MISTRAL_API_KEY") or load_config().get("api_key", "")
 
 
-def set_api_key(key: str):
-    """Persist the API key."""
+def set_api_key(key: str) -> None:
     config = load_config()
     config["api_key"] = key
     save_config(config)

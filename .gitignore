@@ -7,5 +7,9 @@ build/
 *.egg-info/
 .env
 *.exe
+
+# Other people's voices, and your transcripts
+voices/
+Output/
 .venv/
 venv/

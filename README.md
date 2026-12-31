@@ -1,119 +1,95 @@
 # NeoTranscribe
 
-A cross-platform (Windows/Linux) desktop application for transcribing audio files using the Mistral API (Voxtral Mini model) with speaker diarization.
+Turns recordings into transcripts that say who said what. Built for podcasts
+and tabletop sessions: several people, hours long. Runs on Windows and Linux,
+as a window or from the command line, using Mistral's Voxtral 3.
 
-## Features
-
-- Transcribe audio files (MP3, WAV, M4A, FLAC, OGG) using Mistral's Voxtral Mini model
-- Speaker diarization — identifies and labels different speakers
-- Auto-chunking for large files (>100 MB) into ~30-minute segments
-- Rename speakers before exporting (proper label mapping, not text find-replace)
-- Export clean formatted transcripts as .txt files
-- Drag-and-drop or file picker for audio input
-- Persistent API key storage
-
-## Requirements
-
-- Python 3.10+
-- A Mistral API key (get one at https://console.mistral.ai/)
-- FFmpeg installed and on PATH (required by pydub for audio processing)
+- **Knows people by voice.** Name everyone once, save their voices, and the
+  next recording comes back labelled "Alice" and "Bob" instead of "Speaker 1".
+- **Keeps people straight in long recordings.** Anything over 40 minutes is
+  sent in half-hour pieces. A clip of each person goes along with every piece,
+  so Speaker 2 is the same person at the end as at the start.
+- **Never pays twice.** Each piece is saved as it arrives. If something fails
+  halfway, start it again and it carries on from there.
+- **Cuts in the pauses**, not in the middle of a word.
+- **Does several files in a row.** One bad file doesn't stop the rest.
 
 ## Setup
 
-### Windows
+You need Python 3.10 or newer, [FFmpeg](https://ffmpeg.org/download.html) on
+your PATH, and a Mistral API key from <https://console.mistral.ai>. The account
+needs API credit; Mistral's free plan stopped including API use in November
+2026. Voxtral Small Transcribe 3 cost $0.004 a minute at the end of 2026, or
+about 24 cents an hour.
 
-```bash
+```
 pip install -r requirements.txt
-```
-
-### Linux
-
-Install FFmpeg if you don't have it (e.g. `sudo apt install ffmpeg`), then:
-
-```bash
-python3 -m venv .venv
-.venv/bin/pip install PyQt6 requests pydub
-```
-
-## Running from Source
-
-### Windows
-
-```bash
 python main.py
 ```
 
-### Linux
+It asks for the key the first time and remembers it. Setting `MISTRAL_API_KEY`
+works too.
 
-```bash
-.venv/bin/python main.py
+## Voices
+
+After a transcription, type in who everyone is and click **Remember These
+Voices**. Next time, pick that group from the **Voices** menu.
+
+Each group is a folder of clips you can look through and change:
+
+```
+voices/
+    My Podcast/
+        Alice.wav
+        Bob.wav
+        vocabulary.txt
 ```
 
-There is also a command-line interface that skips the GUI entirely:
+A clip should be 3 to 15 seconds of one person talking without interruption.
+Up to eight people per group. `vocabulary.txt` is optional: names and terms that
+keep getting misheard, one per line.
 
-```bash
-.venv/bin/python cli.py my_audio.mp3
+The clips stay on your computer except when they're sent to Mistral with a
+recording, and git ignores the folder. A saved clip is never replaced; to redo
+one, delete the file first.
+
+## Command line
+
+```
+python cli.py episode.mp3                                    # timed lines, beside the recording
+python cli.py episode.mp3 --voices "My Podcast" --readable   # Markdown for reading
+python cli.py episode.mp3 --add-voice "My Podcast" Alice 1:23 1:33
 ```
 
-## Building the .exe
+`--readable` joins each person's sentences into whole turns, with a time marker
+every 15 minutes. `python cli.py --help` lists the rest.
 
-### Option 1: Using the build script
+## Making an .exe
 
-```bash
+```
+pip install pyinstaller
 python build.py
 ```
 
-### Option 2: Using PyInstaller directly
+FFmpeg still has to be installed on the computer that runs it.
 
-```bash
-pyinstaller --onefile --windowed --name NeoTranscribe main.py
-```
-
-### Option 3: Using the spec file
-
-```bash
-pyinstaller build.spec
-```
-
-The executable will be created in the `dist/` folder.
-
-### Bundling FFmpeg
-
-For the .exe to work on machines without FFmpeg installed, you need to bundle ffmpeg.exe:
-
-1. Download a static FFmpeg build from https://www.gyan.dev/ffmpeg/builds/ (get the essentials build)
-2. Extract `ffmpeg.exe` from the archive
-3. Place it in the project root or add it to the PyInstaller build:
-
-```bash
-pyinstaller --onefile --windowed --name NeoTranscribe --add-binary "ffmpeg.exe;." main.py
-```
-
-## Usage
-
-1. Launch the application
-2. On first run, enter your Mistral API key when prompted
-3. Drag and drop an audio file onto the drop zone, or click "Browse..."
-4. Click "Transcribe" and wait for processing
-5. Review the transcript in the preview panel
-6. Rename speakers in the Speaker Mapping section and click "Apply Names"
-7. Click "Export Transcript" to save as a .txt file
-
-## Project Structure
+## Tests
 
 ```
-Transcriber/
-├── main.py              # Application entry point
-├── build.py             # PyInstaller build script
-├── build.spec           # PyInstaller spec file
-├── requirements.txt     # Python dependencies
-├── README.md
-└── src/
-    ├── __init__.py
-    ├── api_client.py    # Mistral API communication
-    ├── chunker.py       # Audio splitting for large files
-    ├── config.py        # Persistent settings (API key)
-    ├── main_window.py   # PyQt6 GUI
-    ├── transcript.py    # Transcript data model and formatting
-    └── worker.py        # Background transcription thread
+python -m unittest
 ```
+
+They run against a stand-in for Mistral, so they're free and need no key, but
+they do need FFmpeg.
+
+## How it fits together
+
+| File | What it does |
+|---|---|
+| `src/job.py` | Runs one recording from start to finish |
+| `src/audio.py` | Finds the pauses and cuts the audio |
+| `src/api_client.py` | Talks to Mistral, and retries when it's busy |
+| `src/voices.py` | Saves and loads voice clips |
+| `src/transcript.py` | Writes the result out |
+| `src/main_window.py`, `src/worker.py` | The window |
+| `cli.py` | The command line |
