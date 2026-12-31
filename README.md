@@ -12,6 +12,8 @@ as a window or from the command line, using Mistral's Voxtral 3.
 - **Never pays twice.** Each piece is saved as it arrives. If something fails
   halfway, start it again and it carries on from there.
 - **Cuts in the pauses**, not in the middle of a word.
+- **Double-checks itself.** Tick a box and a small model on your own computer
+  listens again, marking with (?) any line that sounds like someone else.
 - **Does several files in a row.** One bad file doesn't stop the rest.
 
 ## Setup
@@ -53,11 +55,30 @@ The clips stay on your computer except when they're sent to Mistral with a
 recording, and git ignores the folder. A saved clip is never replaced; to redo
 one, delete the file first.
 
+## Double-checking voices
+
+Tick **Double-check voices** and, once Mistral is done, a second model listens
+to every line on your own computer. A line that sounds like another speaker is
+marked `Name (?)`, and the export lists each one with who it sounds like. Labels
+are never changed for you, since either machine could be the wrong one.
+
+It's free, needs no graphics card, and adds a few minutes to a long recording.
+It works with or without saved voices, and it's good at spotting played clips.
+Lines under a second and a half are too short to judge. You can also tick it
+afterwards and transcribe the same file again: the finished transcript is
+reused, so you only wait for the check.
+
+The first time, it downloads a 26 MB model:
+[WeSpeaker](https://github.com/wenet-e2e/wespeaker) ResNet34-LM, trained on
+VoxCeleb ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), as
+published by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
+
 ## Command line
 
 ```
 python cli.py episode.mp3                                    # timed lines, beside the recording
 python cli.py episode.mp3 --voices "My Podcast" --readable   # Markdown for reading
+python cli.py episode.mp3 --check-voices                     # mark doubtful speakers with (?)
 python cli.py episode.mp3 --add-voice "My Podcast" Alice 1:23 1:33
 ```
 
@@ -90,6 +111,7 @@ they do need FFmpeg.
 | `src/audio.py` | Finds the pauses and cuts the audio |
 | `src/api_client.py` | Talks to Mistral, and retries when it's busy |
 | `src/voices.py` | Saves and loads voice clips |
+| `src/voicecheck.py` | Listens again for mislabelled lines |
 | `src/transcript.py` | Writes the result out |
 | `src/main_window.py`, `src/worker.py` | The window |
 | `cli.py` | The command line |

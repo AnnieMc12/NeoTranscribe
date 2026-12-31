@@ -36,6 +36,10 @@ def jobs_dir() -> Path:
     return _config_dir() / "jobs"
 
 
+def models_dir() -> Path:
+    return _config_dir() / "models"
+
+
 def load_config() -> dict:
     """Read the settings; fall back to the ones saved under the old name."""
     for name in (APP_NAME, OLD_APP_NAME):

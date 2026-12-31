@@ -50,6 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Mistral API key (default: MISTRAL_API_KEY, or the saved one)")
     parser.add_argument("--voices", metavar="GROUP", default="",
                         help="label speakers using the clips in voices/GROUP")
+    parser.add_argument("--check-voices", action="store_true",
+                        help="listen again with a small model on this computer, and mark "
+                             "with (?) any line that sounds like someone else")
     parser.add_argument("--readable", action="store_true",
                         help="write Markdown with whole turns and a time marker every "
                              "15 minutes, instead of one timed line per sentence")
@@ -97,7 +100,7 @@ def main(argv=None) -> int:
             return 1
         group = voices.load_group(args.voices) if args.voices else None
         transcript = job.run(
-            str(path), key, group, model=args.model,
+            str(path), key, group, model=args.model, check_voices=args.check_voices,
             progress=lambda message: print(message, flush=True))
     except (TranscriptionError, audio.AudioError, ValueError,
             argparse.ArgumentTypeError) as e:
@@ -124,6 +127,9 @@ def main(argv=None) -> int:
         beside.write_text(json.dumps(transcript.as_dicts(), indent=2, ensure_ascii=False),
                           encoding="utf-8")
         print(f"Saved {beside}")
+    if transcript.note:
+        print(transcript.note)
+        print(*transcript.doubts(), sep="\n")
     print(f"{len(transcript.segments)} segments, speakers: {', '.join(transcript.names())}")
     return 0
 

@@ -5,6 +5,9 @@ from dataclasses import dataclass, field
 
 UNKNOWN = "unknown"
 
+# What a line is marked with when it sounds like nobody in the recording
+STRANGER = "stranger"
+
 # How often the readable version marks the time
 MARKER_SECONDS = 15 * 60
 
@@ -17,12 +20,15 @@ class Segment:
     start: float
     end: float
     speaker_id: str
+    # Set by the voice check: the speaker ID this sounds more like, or STRANGER
+    doubt: str = ""
 
 
 @dataclass
 class Transcript:
     segments: list[Segment] = field(default_factory=list)
     speaker_map: dict[str, str] = field(default_factory=dict)
+    note: str = ""     # how the voice check went, if it was asked for
 
     @classmethod
     def from_segments(cls, raw: list[dict]) -> "Transcript":
@@ -61,18 +67,36 @@ class Transcript:
 
     # ── Writing it out ────────────────────────────────────────────────
 
+    def _label(self, segment: Segment) -> str:
+        name = self.get_display_name(segment.speaker_id)
+        return f"{name} (?)" if segment.doubt else name
+
+    def doubts(self) -> list[str]:
+        """The marked lines, each with who it sounds like."""
+        lines = []
+        for s in self.segments:
+            if s.doubt:
+                like = ("nobody here, maybe a played clip" if s.doubt == STRANGER
+                        else self.get_display_name(s.doubt))
+                lines.append(f"[{_clock(s.start)}] {self.get_display_name(s.speaker_id)}: "
+                             f"sounds like {like}")
+        return lines
+
     def format_transcript(self) -> str:
         """Every segment on its own timed line."""
         return "\n".join(
-            f"[{_clock(s.start)}] {self.get_display_name(s.speaker_id)}: {s.text}"
+            f"[{_clock(s.start)}] {self._label(s)}: {s.text}"
             for s in self.segments)
 
     def format_export(self, original_filename: str, export_date: str) -> str:
+        doubts = self.doubts()
+        checked = ("\nLines marked (?) sounded like someone else:\n"
+                   + "\n".join(doubts) + "\n") if doubts else ""
         return (
             f"TRANSCRIPT: {original_filename}\n"
             f"Date: {export_date}\n"
             f"Speakers: {', '.join(self.names())}\n"
-            f"\n---\n\n" + self.format_transcript() + "\n"
+            f"{checked}\n---\n\n" + self.format_transcript() + "\n"
         )
 
     def format_readable(self, title: str) -> str:
@@ -87,7 +111,7 @@ class Transcript:
 
         for s in self.segments:
             quarter = int(s.start // MARKER_SECONDS)
-            name = self.get_display_name(s.speaker_id)
+            name = self._label(s)
             if quarter != marker:
                 finish()
                 marker = quarter

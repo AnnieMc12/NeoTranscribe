@@ -93,6 +93,24 @@ class TestWindow(Case):
         self.assertEqual(len(self.popups), 1)
         self.assertIn("credit", self.popups[0])
 
+    def test_double_check_box_reaches_the_job(self):
+        self.record((ROB, 5), (ALI, 5))
+        seen = []
+
+        def check(path, transcript, group, **kw):
+            seen.append(path)
+            transcript.segments[1].doubt = transcript.segments[0].speaker_id
+            return 1
+
+        self.window._check_box.setChecked(True)
+        self.window._files_given([self.path])
+        with mock.patch("src.voicecheck.check", check):
+            self.window._start()
+            self.wait()
+        self.assertEqual(seen, [self.path])
+        self.assertIn("Speaker 2 (?):", self.window._view.toPlainText())
+        self.assertIn("marked 1 line with (?)", self.window.statusBar().currentMessage())
+
     def test_cancel_then_carry_on(self):
         self.record(*LONG)
         self.window._files_given([self.path])

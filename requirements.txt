@@ -1,2 +1,7 @@
 PyQt6>=6.6.0
 requests>=2.31.0
+
+# For "Double-check voices". Everything else works without them.
+kaldi-native-fbank>=1.20
+numpy>=1.26
+onnxruntime>=1.18

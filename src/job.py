@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from . import audio, voices
+from . import audio, voicecheck, voices
 from .api_client import MAX_REFERENCES, MODEL, Cancelled, transcribe
 from .config import jobs_dir
 from .transcript import Transcript
@@ -103,10 +103,16 @@ def run(
     api_key: str,
     group: voices.VoiceGroup | None = None,
     model: str = MODEL,
+    check_voices: bool = False,
     progress: Callable[[str], None] = lambda message: None,
     cancelled: Callable[[], bool] = lambda: False,
 ) -> Transcript:
-    """Transcribe a recording, picking up where an earlier try left off."""
+    """Transcribe a recording, picking up where an earlier try left off.
+
+    check_voices: listen again with a small model on this computer, and mark
+        the lines that sound like someone else. Since finished pieces are
+        saved, this can be switched on later without paying again.
+    """
     if Path(path).suffix.lower() not in audio.SUPPORTED_EXTENSIONS:
         raise audio.AudioError(f"Can't read {Path(path).suffix or 'this kind of'} files.")
     group = group or voices.VoiceGroup()
@@ -152,7 +158,19 @@ def run(
             everything += segments
     finally:
         shutil.rmtree(temp, ignore_errors=True)
-    return Transcript.from_segments(everything)
+    transcript = Transcript.from_segments(everything)
+    if check_voices:
+        try:
+            marked = voicecheck.check(path, transcript, group,
+                                      progress=progress, cancelled=cancelled)
+        except voicecheck.CheckError as e:
+            # The transcript is good without it. Don't hold it back.
+            transcript.note = f"The voice check didn't run. {e}"
+        else:
+            transcript.note = (
+                f"The voice check marked {marked} line{'' if marked == 1 else 's'} with (?)."
+                if marked else "The voice check found nothing to question.")
+    return transcript
 
 
 def _segments(response: dict, piece: audio.Piece) -> list[dict]:

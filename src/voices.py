@@ -89,6 +89,8 @@ def best_stretch(segments: list[dict], speaker: str) -> audio.Piece | None:
     for seg in sorted(segments, key=lambda s: s.get("start") or 0.0):
         start, end = seg.get("start") or 0.0, seg.get("end") or 0.0
         who, text = seg.get("speaker_id"), (seg.get("text") or "")
+        if seg.get("doubt"):
+            who = None      # still talking, but we can't swear to who
         if end <= start:
             continue
         if turns and turns[-1][2] == who and start - turns[-1][1] < 0.6:

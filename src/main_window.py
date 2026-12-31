@@ -163,6 +163,14 @@ class MainWindow(QMainWindow):
             "Label speakers by name, using clips saved from an earlier recording.")
         self._voices_box.activated.connect(self._voices_chosen)
         options.addWidget(self._voices_box)
+        self._check_box = QCheckBox("Double-check voices")
+        self._check_box.setToolTip(
+            "Listen again with a small model on this computer, and mark with (?) any line\n"
+            "that sounds like someone else. Free, adds a few minutes, and doesn't use\n"
+            "the graphics card. The first time, it downloads the 26 MB model.")
+        self._check_box.setChecked(bool(load_config().get("check_voices")))
+        self._check_box.toggled.connect(self._check_toggled)
+        options.addWidget(self._check_box)
         options.addStretch()
         self._queue_mode = QCheckBox("Do several files")
         self._queue_mode.setToolTip(
@@ -257,7 +265,7 @@ class MainWindow(QMainWindow):
             else "Transcribe")
         self._cancel_btn.setVisible(busy)
         for widget in (self._browse_btn, self._drop_zone, self._queue_mode,
-                       self._voices_box, self._clear_btn):
+                       self._voices_box, self._check_box, self._clear_btn):
             widget.setEnabled(not busy)
         self._queue_group.setVisible(several)
         self._file_label.setVisible(not several)
@@ -299,6 +307,11 @@ class MainWindow(QMainWindow):
     def _voices_chosen(self, _index: int):
         config = load_config()
         config["voices"] = self._voices_box.currentData() or ""
+        save_config(config)
+
+    def _check_toggled(self, on: bool):
+        config = load_config()
+        config["check_voices"] = on
         save_config(config)
 
     def _remember_voices(self):
@@ -392,7 +405,8 @@ class MainWindow(QMainWindow):
 
     def _run(self, path: str):
         worker = TranscriptionWorker(
-            path, get_api_key(), self._voices_box.currentData() or "", self)
+            path, get_api_key(), self._voices_box.currentData() or "",
+            self._check_box.isChecked(), self)
         worker.progress.connect(self._on_progress)
         worker.done.connect(self._on_done)
         worker.error.connect(self._on_error)
@@ -421,7 +435,7 @@ class MainWindow(QMainWindow):
         if self._queue_at < 0:
             self._transcript, self._transcribed_file = transcript, path
             self._show_speakers()
-            self._set_status("Done.")
+            self._set_status(f"Done. {transcript.note}".strip())
             return
         try:
             folder = output_dir()
@@ -431,7 +445,8 @@ class MainWindow(QMainWindow):
         except OSError as e:
             self._mark_queue(f"couldn't be saved: {e}", failed=True)
         else:
-            self._mark_queue("done")
+            marked = len(transcript.doubts())
+            self._mark_queue(f"done, {marked} to check" if marked else "done")
             self._queue_saved += 1
         self._advance_queue()
 
