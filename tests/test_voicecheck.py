@@ -108,16 +108,25 @@ class TestMarks(unittest.TestCase):
         self.assertEqual(voices.best_stretch(lines, "a").start, 20)
 
 
-class TestDownload(unittest.TestCase):
+class TestModelFile(unittest.TestCase):
+    def test_the_copy_in_the_repo_is_used_and_intact(self):
+        with mock.patch("src.voicecheck.requests.get") as get:
+            path = voicecheck._model_path(lambda m: None)
+        get.assert_not_called()
+        self.assertEqual(path, voicecheck.BUNDLED_MODEL)
+        self.assertEqual(voicecheck.hashlib.sha256(path.read_bytes()).hexdigest(),
+                         voicecheck.MODEL_SHA256)
+
     def fetch(self, content):
         response = mock.MagicMock()
         response.__enter__.return_value = response
         response.iter_content.return_value = [content]
-        with mock.patch("src.voicecheck.requests.get", return_value=response) as get:
+        with mock.patch("src.voicecheck.requests.get", return_value=response) as get, \
+                mock.patch("src.voicecheck.BUNDLED_MODEL", Path("missing.onnx")):
             path = voicecheck._model_path(lambda m: None)
         return path, get
 
-    def test_only_the_right_file_is_kept(self):
+    def test_without_it_only_the_right_download_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch("src.voicecheck.models_dir", lambda: Path(tmp)):
             with self.assertRaisesRegex(voicecheck.CheckError, "download properly"):

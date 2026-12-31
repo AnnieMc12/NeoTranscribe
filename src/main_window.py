@@ -167,7 +167,7 @@ class MainWindow(QMainWindow):
         self._check_box.setToolTip(
             "Listen again with a small model on this computer, and mark with (?) any line\n"
             "that sounds like someone else. Free, adds a few minutes, and doesn't use\n"
-            "the graphics card. The first time, it downloads the 26 MB model.")
+            "the graphics card.")
         self._check_box.setChecked(bool(load_config().get("check_voices")))
         self._check_box.toggled.connect(self._check_toggled)
         options.addWidget(self._check_box)

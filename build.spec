@@ -6,7 +6,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('models', 'models')],
     hiddenimports=[
         'PyQt6',
         'PyQt6.QtCore',

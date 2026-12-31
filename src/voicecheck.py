@@ -8,7 +8,8 @@ reason for a person to listen, not proof of which one is right.
 It needs no graphics card. A three-hour recording takes a few minutes.
 
 The model is WeSpeaker's ResNet34-LM, trained on VoxCeleb (CC BY 4.0), in the
-ONNX form published by the sherpa-onnx project.
+ONNX form published by the sherpa-onnx project. A copy comes with NeoTranscribe,
+in models/.
 """
 
 import hashlib
@@ -31,6 +32,8 @@ MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
              "speaker-recongition-models/" + MODEL_NAME)   # their spelling
 MODEL_SHA256 = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
 
+BUNDLED_MODEL = Path(__file__).resolve().parent.parent / "models" / MODEL_NAME
+
 RATE = 16000
 CHECK_SECONDS = 1.5    # shorter than this, there isn't enough voice to judge
 LEARN_SECONDS = 3.0    # lines this long are used to learn what someone sounds like
@@ -48,7 +51,9 @@ class CheckError(Exception):
 
 
 def _model_path(progress: Callable[[str], None]) -> Path:
-    """The model file, fetched the first time it's needed."""
+    """The model file: the copy that came with the app, or else a download."""
+    if BUNDLED_MODEL.is_file():
+        return BUNDLED_MODEL
     path = models_dir() / MODEL_NAME
     if path.is_file():
         return path

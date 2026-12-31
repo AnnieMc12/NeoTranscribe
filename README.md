@@ -68,7 +68,7 @@ Lines under a second and a half are too short to judge. You can also tick it
 afterwards and transcribe the same file again: the finished transcript is
 reused, so you only wait for the check.
 
-The first time, it downloads a 26 MB model:
+The 26 MB model comes with NeoTranscribe, in [`models`](models/README.md). It's
 [WeSpeaker](https://github.com/wenet-e2e/wespeaker) ResNet34-LM, trained on
 VoxCeleb ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), as
 published by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).

@@ -14,6 +14,7 @@ def main():
         "--windowed",
         "--name", "NeoTranscribe",
         "--add-data", f"src{os.pathsep}src",
+        "--add-data", f"models{os.pathsep}models",
         "main.py",
     ]
 
