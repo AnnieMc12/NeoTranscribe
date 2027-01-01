@@ -9,8 +9,9 @@ as a window or from the command line, using Mistral's Voxtral 3.
 - **Keeps people straight in long recordings.** Anything over 40 minutes is
   sent in half-hour pieces. A clip of each person goes along with every piece,
   so Speaker 2 is the same person at the end as at the start.
-- **Never pays twice.** Each piece is saved as it arrives. If something fails
-  halfway, start it again and it carries on from there.
+- **Doesn't pay twice.** Each piece is saved as it arrives. If something fails
+  halfway, start it again and it carries on from there. It asks before doing
+  anything that would charge you again for the same recording.
 - **Cuts in the pauses**, not in the middle of a word.
 - **Double-checks itself.** Tick a box and a small model on your own computer
   listens again, marking with (?) any line that sounds like someone else.
@@ -64,14 +65,25 @@ are never changed for you, since either machine could be the wrong one.
 
 It's free, needs no graphics card, and adds a few minutes to a long recording.
 It works with or without saved voices, and it's good at spotting played clips.
-Lines under a second and a half are too short to judge. You can also tick it
-afterwards and transcribe the same file again: the finished transcript is
-reused, so you only wait for the check.
+Lines under a second and a half are too short to judge. To check a transcript
+that's already on screen, click **Double-Check This Transcript**. It keeps the
+names you've typed.
 
 The 26 MB model comes with NeoTranscribe, in [`models`](models/README.md). It's
 [WeSpeaker](https://github.com/wenet-e2e/wespeaker) ResNet34-LM, trained on
 VoxCeleb ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), as
 published by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
+
+## What it keeps
+
+Finished pieces, and the names you type in, are saved so nothing has to be paid
+for again. They stay until you delete them, in `%APPDATA%\NeoTranscribe\jobs` on
+Windows or `~/.config/neotranscribe/jobs` on Linux. That's the full text of
+whatever was said, so for anything private, use **Recording > Forget This
+Recording** when you're done. **Recording > Transcribe Again From Scratch** is
+for when Mistral sent back nonsense, and costs the same as the first time.
+
+If a request times out it's sent again, and Mistral may charge for both.
 
 ## Command line
 
@@ -79,6 +91,8 @@ published by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
 python cli.py episode.mp3                                    # timed lines, beside the recording
 python cli.py episode.mp3 --voices "My Podcast" --readable   # Markdown for reading
 python cli.py episode.mp3 --check-voices                     # mark doubtful speakers with (?)
+python cli.py episode.mp3 --fresh                            # start over, and pay again
+python cli.py episode.mp3 --forget                           # delete its saved pieces
 python cli.py episode.mp3 --add-voice "My Podcast" Alice 1:23 1:33
 ```
 

@@ -28,7 +28,8 @@ class Segment:
 class Transcript:
     segments: list[Segment] = field(default_factory=list)
     speaker_map: dict[str, str] = field(default_factory=dict)
-    note: str = ""     # how the voice check went, if it was asked for
+    note: str = ""     # anything worth telling the person who asked for it
+    folder: str = ""   # where this job's finished pieces are kept
 
     @classmethod
     def from_segments(cls, raw: list[dict]) -> "Transcript":

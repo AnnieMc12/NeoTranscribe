@@ -112,7 +112,61 @@ class TestSpeakers(Case):
         self.assertEqual((piece.start, piece.end), (20, 26))
 
 
+    def test_someone_who_only_speaks_briefly_keeps_their_number(self):
+        quiet = [(ROB, 7), (ALI, 1.6), (ROB, 7), (ALI, 1.6), (ROB, 7), (ALI, 1.6)]
+        self.record(*quiet * 3)
+        labels = self.who(job.run(self.path, "k"))
+        self.assertGreaterEqual(len(self.server.requests), 2)
+        self.assertEqual(labels, {ROB: {"speaker_1"}, ALI: {"speaker_2"}})
+
+    def test_a_ninth_voice_is_refused(self):
+        self.record((ROB, 6), (ALI, 6))
+        folder = self.dir / "voices" / "Full"
+        folder.mkdir(parents=True)
+        for n in range(8):
+            make_recording(folder / f"p{n}.wav", [(300 + n * 100, 5)])
+        transcript = job.run(self.path, "k")
+        saved, skipped = voices.remember(
+            self.path, transcript.as_dicts(), {"speaker_1": "Ninth"}, "Full")
+        self.assertEqual((saved, skipped), ([], ["Ninth"]))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(
+                cli.main([self.path, "--add-voice", "Full", "Ninth", "0", "5"]), 1)
+        self.assertIn("holds 8", err.getvalue())
+        voices.load_group("Full")
+
+
 class TestNothingPaidTwice(Case):
+    def test_no_voice_check_failure_loses_the_transcript(self):
+        self.record((ROB, 5), (ALI, 5))
+        with mock.patch("src.voicecheck.check", side_effect=RuntimeError("boom")):
+            transcript = job.run(self.path, "k", check_voices=True)
+        self.assertEqual(len(transcript.segments), 2)
+        self.assertIn("boom", transcript.note)
+        with mock.patch.dict("sys.modules", {"numpy": None}):
+            transcript = job.run(self.path, "k", check_voices=True)
+        self.assertIn("pip install -r requirements.txt", transcript.note)
+
+    def test_silence_is_mentioned_and_can_be_retried(self):
+        self.record((ROB, 5), (ALI, 5))
+        nothing = {"text": "", "segments": []}
+        with mock.patch("src.job.transcribe", return_value=nothing), \
+                mock.patch("src.job.SUSPICIOUS_SECONDS", 5):
+            self.assertIn("heard no words", job.run(self.path, "k").note)
+        self.assertEqual(job.run(self.path, "k").segments, [])
+        self.assertEqual(len(job.run(self.path, "k", fresh=True).segments), 2)
+
+    def test_forgetting_leaves_other_recordings_alone(self):
+        self.record((ROB, 5))
+        other = str(self.dir / "show-2.mp3")
+        make_recording(other, [(ALI, 5)])
+        for path in (self.path, other):
+            job.run(path, "k")
+        self.assertTrue(job.is_finished(self.path))
+        self.assertEqual(job.forget(self.path), 1)
+        self.assertFalse(job.was_paid_for(self.path))
+        self.assertTrue(job.is_finished(other))
+
     def test_failure_keeps_finished_pieces(self):
         self.record(*LONG)
         self.server.failures = {3: (402, {})}
@@ -226,6 +280,13 @@ class TestCommandLine(Case):
 
 
 class TestConfig(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Windows keeps it private already")
+    def test_only_the_owner_can_read_the_key(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("src.config._config_dir", lambda name="": Path(tmp)):
+            config.set_api_key("secret")
+            self.assertEqual((Path(tmp) / "config.json").stat().st_mode & 0o777, 0o600)
+
     def test_key_saved_under_the_old_name_still_works(self):
         with tempfile.TemporaryDirectory() as tmp:
             old = Path(tmp) / "VoxtralTranscriber"

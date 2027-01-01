@@ -11,6 +11,7 @@ import requests
 API_URL = "https://api.mistral.ai/v1/audio/transcriptions"
 MODEL = "voxtral-small-transcribe-3"
 TIMEOUT_SECONDS = 900
+PRICE_PER_MINUTE = 0.004     # US dollars, at the end of 2026
 
 # Waits between tries when the service is busy or the connection drops
 RETRY_WAITS = (5, 15, 30, 60, 90, 120)

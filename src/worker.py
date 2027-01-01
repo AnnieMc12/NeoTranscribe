@@ -17,12 +17,16 @@ class TranscriptionWorker(QThread):
     stopped = pyqtSignal()
 
     def __init__(self, file_path: str, api_key: str, group_name: str = "",
-                 check_voices: bool = False, parent=None):
+                 check_voices: bool = False, parent=None, fresh: bool = False,
+                 transcript=None):
+        """transcript: one that's done already, to double-check and nothing else."""
         super().__init__(parent)
         self.file_path = file_path
         self.api_key = api_key
         self.group_name = group_name
         self.check_voices = check_voices
+        self.fresh = fresh
+        self.transcript = transcript
         self._cancelled = False
 
     def cancel(self):
@@ -31,9 +35,15 @@ class TranscriptionWorker(QThread):
     def run(self):
         try:
             group = voices.load_group(self.group_name) if self.group_name else None
-            transcript = job.run(
-                self.file_path, self.api_key, group, check_voices=self.check_voices,
-                progress=self.progress.emit, cancelled=lambda: self._cancelled)
+            reporting = {"progress": self.progress.emit,
+                         "cancelled": lambda: self._cancelled}
+            if self.transcript is not None:
+                transcript = job.double_check(
+                    self.file_path, self.transcript, group, **reporting)
+            else:
+                transcript = job.run(
+                    self.file_path, self.api_key, group, fresh=self.fresh,
+                    check_voices=self.check_voices, **reporting)
         except Cancelled:
             self.stopped.emit()
         except TranscriptionError as e:

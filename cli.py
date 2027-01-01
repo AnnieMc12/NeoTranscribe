@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from src import audio, job, voices
-from src.api_client import MODEL, Cancelled, TranscriptionError
+from src.api_client import MAX_REFERENCES, MODEL, Cancelled, TranscriptionError
 from src.config import get_api_key, voices_dir
 
 
@@ -53,6 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check-voices", action="store_true",
                         help="listen again with a small model on this computer, and mark "
                              "with (?) any line that sounds like someone else")
+    parser.add_argument("--fresh", action="store_true",
+                        help="transcribe it all again, and pay for it again, even if "
+                             "it's already done")
+    parser.add_argument("--forget", action="store_true",
+                        help="don't transcribe; delete the saved pieces of this recording")
     parser.add_argument("--readable", action="store_true",
                         help="write Markdown with whole turns and a time marker every "
                              "15 minutes, instead of one timed line per sentence")
@@ -77,6 +82,11 @@ def add_voice(recording: str, group: str, name: str, start: str, end: str) -> in
     if target.exists():
         print(f"There's already a clip at {target}. Move it first.", file=sys.stderr)
         return 1
+    if target.parent.is_dir() and sum(
+            p.suffix.lower() in voices.CLIP_EXTENSIONS
+            for p in target.parent.iterdir()) >= MAX_REFERENCES:
+        print(voices.FULL, file=sys.stderr)
+        return 1
     clip = voices.cut_clip(recording, piece)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(clip)
@@ -93,14 +103,22 @@ def main(argv=None) -> int:
     try:
         if args.add_voice:
             return add_voice(str(path), *args.add_voice)
+        if args.forget:
+            print("Forgotten." if job.forget(str(path)) else "Nothing was saved.")
+            return 0
         key = args.key or get_api_key()
         if not key:
             print("No API key. Use --key, set MISTRAL_API_KEY, or save one in the app.",
                   file=sys.stderr)
             return 1
         group = voices.load_group(args.voices) if args.voices else None
+        if (job.was_paid_for(str(path)) and not args.fresh
+                and not job.is_finished(str(path), group, args.model)):
+            print("Some of this was transcribed before with different voices. "
+                  "New voices make it a new job, charged from the start.")
         transcript = job.run(
             str(path), key, group, model=args.model, check_voices=args.check_voices,
+            fresh=args.fresh,
             progress=lambda message: print(message, flush=True))
     except (TranscriptionError, audio.AudioError, ValueError,
             argparse.ArgumentTypeError) as e:

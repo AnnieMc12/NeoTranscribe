@@ -1,28 +1,9 @@
-"""Build script for creating a standalone executable with PyInstaller."""
+"""Builds the standalone program with PyInstaller, as build.spec describes it."""
 
-import os
 import subprocess
 import sys
 
-
-def main():
-    cmd = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--onefile",
-        "--windowed",
-        "--name", "NeoTranscribe",
-        "--add-data", f"src{os.pathsep}src",
-        "--add-data", f"models{os.pathsep}models",
-        "main.py",
-    ]
-
-    print("Running PyInstaller...")
-    print(" ".join(cmd))
-    subprocess.run(cmd, check=True)
-    print("\nBuild complete! Executable is in the dist/ folder.")
-
-
 if __name__ == "__main__":
-    main()
+    subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "build.spec"],
+                   check=True)
+    print("\nDone. The program is in the dist folder.")

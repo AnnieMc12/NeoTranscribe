@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 from src import main_window  # noqa: E402
 from tests.fake_mistral import make_recording  # noqa: E402
 from tests.test_neotranscribe import ALI, LONG, ROB, Case  # noqa: E402
+from tests.test_voicecheck import tone_model  # noqa: E402
 
 
 class TestWindow(Case):
@@ -32,6 +33,12 @@ class TestWindow(Case):
             patcher = mock.patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.questions, self.answer = [], QMessageBox.StandardButton.Yes
+        patcher = mock.patch.object(
+            QMessageBox, "question",
+            lambda *a: self.questions.append(a[-1]) or self.answer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         for kind in ("critical", "information", "warning"):
             patcher = mock.patch.object(
                 QMessageBox, kind, lambda *a: self.popups.append(a[-1]))
@@ -123,6 +130,81 @@ class TestWindow(Case):
         self.wait()
         self.assertIsNotNone(self.window._transcript)
         self.assertLess(asked, len(self.server.requests))
+
+    def one_done(self):
+        self.record((ROB, 6), (ALI, 6))
+        self.window._files_given([self.path])
+        self.window._start()
+        self.wait()
+
+    def test_saving_voices_then_checking_is_free(self):
+        self.one_done()
+        self.window._speaker_inputs["speaker_1"].setText("Rob")
+        with mock.patch.object(main_window.QInputDialog, "getItem",
+                               return_value=("My Show", True)):
+            self.window._remember_voices()
+        with mock.patch("src.voicecheck.load_model", lambda progress: tone_model):
+            self.window._double_check()
+            self.wait()
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertIn("nothing to question", self.window.statusBar().currentMessage())
+        self.assertIn("Rob: tone300", self.window._view.toPlainText())
+
+    def test_asks_before_charging_twice(self):
+        self.one_done()
+        self.window._start()                      # the same job again is free
+        self.wait()
+        self.assertEqual(self.questions, [])
+        self.window._speaker_inputs["speaker_1"].setText("Rob")
+        with mock.patch.object(main_window.QInputDialog, "getItem",
+                               return_value=("My Show", True)):
+            self.window._remember_voices()
+        self.answer = QMessageBox.StandardButton.No
+        self.window._start()
+        self.wait()
+        self.assertIn("$0.01", self.questions[0])
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertIsNotNone(self.window._transcript)
+
+    def test_from_scratch_and_forget(self):
+        self.one_done()
+        self.window._start_fresh()
+        self.wait()
+        self.assertEqual(len(self.server.requests), 2)
+        self.window._forget()
+        self.assertEqual(list((self.dir / "jobs").iterdir()), [])
+        self.assertFalse(self.window._export_btn.isEnabled())
+
+    def test_typed_names_outlive_the_window(self):
+        self.one_done()
+        box = self.window._speaker_inputs["speaker_2"]
+        box.setText("Ali")
+        box.editingFinished.emit()
+        self.window = main_window.MainWindow()
+        self.window._files_given([self.path])
+        self.window._start()
+        self.wait()
+        self.assertEqual(self.window._speaker_inputs["speaker_2"].text(), "Ali")
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_the_screen_matches_what_export_saves(self):
+        self.one_done()
+        before = self.window._view.toPlainText()
+        other = str(self.dir / "other.mp3")
+        make_recording(other, [(700, 5), (900, 5)])
+        self.window._queue_mode.setChecked(True)
+        self.window._files_given([other])
+        self.window._start()
+        self.wait()
+        self.assertIn("tone700", self.window._view.toPlainText())
+        self.window._queue_mode.setChecked(False)
+        self.assertEqual(self.window._view.toPlainText(), before)
+        # ...and a file from the batch can be brought back
+        self.window._queue_mode.setChecked(True)
+        self.window._open_finished(0)
+        self.assertIn("tone700", self.window._view.toPlainText())
+        self.assertTrue(self.window._export_btn.isEnabled())
+        self.assertEqual(self.window._transcribed_file, other)
 
 
 if __name__ == "__main__":

@@ -164,9 +164,9 @@ def check(
 
     A marked line's `doubt` is the speaker ID it sounds like, or STRANGER.
     """
+    model = model or load_model(progress)     # says so nicely if numpy's missing
     import numpy as np
 
-    model = model or load_model(progress)
     lines = [s for s in transcript.segments if s.end - s.start >= CHECK_SECONDS]
     spans = [(s.start, min(s.end, s.start + LONGEST_SECONDS)) for s in lines]
     prints = []
@@ -184,7 +184,10 @@ def check(
                 if p is not None and s.end - s.start >= LEARN_SECONDS]
     known = {}
     for who in transcript.speaker_map:
-        clip = group.clips.get(who) if group else None
+        # The label is their name if Mistral was sent their clip. If they've
+        # been named since, go by that.
+        clip = group and (group.clips.get(who)
+                          or group.clips.get(transcript.get_display_name(who)))
         if clip:
             known[who] = _unit(model(_clip_samples(clip)))
         else:

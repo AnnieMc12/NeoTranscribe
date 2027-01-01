@@ -10,7 +10,11 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
-SUPPORTED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
+# Video is fine too: only its sound is used.
+SUPPORTED_EXTENSIONS = {
+    ".mp3", ".wav", ".m4a", ".m4b", ".flac", ".ogg", ".opus", ".aac", ".wma",
+    ".mp4", ".mkv", ".mov", ".webm",
+}
 
 # Longest stretch sent in one request. Mistral caps a request by how much
 # audio fits in the model's context, not by file size, so this is a length.
@@ -76,6 +80,21 @@ def cut(path: str, piece: Piece, out_path: str, lossless: bool = False) -> None:
         "-ss", f"{piece.start:.3f}", "-t", f"{piece.end - piece.start:.3f}",
         "-i", path, "-vn", "-map_metadata", "-1",
         "-ac", "1", "-ar", "16000", *codec, out_path,
+    )
+    if result.returncode != 0:
+        lines = result.stderr.strip().splitlines()
+        raise AudioError(f"Couldn't cut the audio: {lines[-1] if lines else 'ffmpeg failed'}")
+
+
+def join(path: str, pieces: list[Piece], out_path: str) -> None:
+    """Write several stretches, in order of time, out as one."""
+    first, last = pieces[0].start, pieces[-1].end
+    wanted = "+".join(f"between(t,{p.start - first:.3f},{p.end - first:.3f})" for p in pieces)
+    result = _run(
+        "ffmpeg", "-v", "error", "-y",
+        "-ss", f"{first:.3f}", "-t", f"{last - first:.3f}", "-i", path, "-vn",
+        "-map_metadata", "-1", "-ac", "1", "-ar", "16000",
+        "-af", f"aselect='{wanted}',asetpts=N/SR/TB", out_path,
     )
     if result.returncode != 0:
         lines = result.stderr.strip().splitlines()

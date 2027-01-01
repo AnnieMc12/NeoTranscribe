@@ -12,6 +12,7 @@ each new piece, and people keep the same label all the way through.
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -21,6 +22,10 @@ from . import audio, voicecheck, voices
 from .api_client import MAX_REFERENCES, MODEL, Cancelled, transcribe
 from .config import jobs_dir
 from .transcript import Transcript
+
+
+# A piece this long with no words in it is silence, or something went wrong
+SUSPICIOUS_SECONDS = 60
 
 
 def _job_folder(path: str, model: str, group: voices.VoiceGroup) -> Path:
@@ -33,6 +38,52 @@ def _job_folder(path: str, model: str, group: voices.VoiceGroup) -> Path:
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     stem = voices.safe_name(Path(path).stem)[:60] or "recording"
     return jobs_dir() / f"{stem}-{digest}"
+
+
+def _about(path: str) -> dict:
+    """Enough to recognise a recording whatever options it was run with."""
+    info = os.stat(path)
+    return {"name": os.path.basename(path), "size": info.st_size,
+            "modified": int(info.st_mtime)}
+
+
+def _folders(path: str) -> list[Path]:
+    """Every saved job for this recording, whatever its options."""
+    stem = voices.safe_name(Path(path).stem)[:60] or "recording"
+    named = re.compile(re.escape(stem) + r"-[0-9a-f]{12}")
+    if not jobs_dir().is_dir():
+        return []
+    about = _about(path)
+    return [f for f in jobs_dir().iterdir() if named.fullmatch(f.name)
+            and _load(f / "about.json") in (about, None)]
+
+
+def is_finished(path: str, group: voices.VoiceGroup | None = None,
+                model: str = MODEL) -> bool:
+    """Is this exact job saved in full, so that running it again is free?"""
+    folder = _job_folder(path, model, group or voices.VoiceGroup())
+    planned = _load(folder / "plan.json")
+    return bool(planned) and all(
+        (folder / f"part_{n:03d}.json").is_file() for n in range(1, len(planned) + 1))
+
+
+def was_paid_for(path: str) -> bool:
+    """Has any of this recording been transcribed, under any options?"""
+    return any(any(f.glob("part_*.json")) for f in _folders(path))
+
+
+def forget(path: str) -> int:
+    """Delete everything saved about a recording; return how many jobs."""
+    folders = _folders(path)
+    for folder in folders:
+        shutil.rmtree(folder)
+    return len(folders)
+
+
+def save_names(transcript: Transcript) -> None:
+    """Keep the names someone typed in, beside the pieces they belong to."""
+    if transcript.folder and Path(transcript.folder).is_dir():
+        _save(Path(transcript.folder) / "names.json", transcript.speaker_map)
 
 
 def _load(path: Path):
@@ -93,7 +144,8 @@ class _Cast:
                 self.count = max(self.count, int(who.split("_")[1]))
             if len(self.named) + len(self.unnamed) >= MAX_REFERENCES:
                 continue
-            piece = voices.best_stretch(segments, who)
+            piece = (voices.best_stretch(segments, who)
+                     or voices.short_stretches(segments, who))
             if piece:
                 self.unnamed[who] = voices.cut_clip(self.recording, piece)
 
@@ -104,6 +156,7 @@ def run(
     group: voices.VoiceGroup | None = None,
     model: str = MODEL,
     check_voices: bool = False,
+    fresh: bool = False,
     progress: Callable[[str], None] = lambda message: None,
     cancelled: Callable[[], bool] = lambda: False,
 ) -> Transcript:
@@ -112,6 +165,8 @@ def run(
     check_voices: listen again with a small model on this computer, and mark
         the lines that sound like someone else. Since finished pieces are
         saved, this can be switched on later without paying again.
+    fresh: ignore what's saved and transcribe it all again, which costs the
+        same as the first time. For when Mistral sent back nonsense.
     """
     if Path(path).suffix.lower() not in audio.SUPPORTED_EXTENSIONS:
         raise audio.AudioError(f"Can't read {Path(path).suffix or 'this kind of'} files.")
@@ -119,6 +174,10 @@ def run(
     folder = _job_folder(path, model, group)
     progress("Reading the recording...")
 
+    if fresh:
+        for part in folder.glob("part_*.json"):
+            part.unlink()
+    _save(folder / "about.json", _about(path))
     planned = _load(folder / "plan.json")
     if planned:
         pieces = [audio.Piece(*p) for p in planned]
@@ -128,6 +187,7 @@ def run(
 
     cast = _Cast(path, group)
     everything: list[dict] = []
+    wordless: list[str] = []
     total = len(pieces)
     temp = tempfile.mkdtemp(prefix="neotranscribe_")
     try:
@@ -155,21 +215,50 @@ def run(
                 _save(saved, segments)
             if n < total:
                 cast.learn(segments)
+            if not segments and piece.end - piece.start >= SUSPICIOUS_SECONDS:
+                wordless.append(part)
             everything += segments
     finally:
         shutil.rmtree(temp, ignore_errors=True)
     transcript = Transcript.from_segments(everything)
+    transcript.folder = str(folder)
+    for who, name in (_load(folder / "names.json") or {}).items():
+        if who in transcript.speaker_map:
+            transcript.set_display_name(who, name)
     if check_voices:
-        try:
-            marked = voicecheck.check(path, transcript, group,
-                                      progress=progress, cancelled=cancelled)
-        except voicecheck.CheckError as e:
-            # The transcript is good without it. Don't hold it back.
-            transcript.note = f"The voice check didn't run. {e}"
-        else:
-            transcript.note = (
-                f"The voice check marked {marked} line{'' if marked == 1 else 's'} with (?)."
-                if marked else "The voice check found nothing to question.")
+        double_check(path, transcript, group, progress, cancelled)
+    if wordless:
+        transcript.note = (
+            f"Mistral heard no words in {' or '.join(wordless)}. If that isn't "
+            f"silence, transcribe it again from scratch. {transcript.note}").strip()
+    return transcript
+
+
+def double_check(
+    path: str,
+    transcript: Transcript,
+    group: voices.VoiceGroup | None = None,
+    progress: Callable[[str], None] = lambda message: None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> Transcript:
+    """Mark the lines that sound like someone else. Costs nothing.
+
+    The transcript is good without this, so whatever goes wrong here ends up
+    in its note and never takes the transcript down with it.
+    """
+    try:
+        marked = voicecheck.check(path, transcript, group,
+                                  progress=progress, cancelled=cancelled)
+    except Cancelled:
+        raise
+    except voicecheck.CheckError as e:
+        transcript.note = f"The voice check didn't run. {e}"
+    except Exception as e:
+        transcript.note = f"The voice check didn't run ({type(e).__name__}: {e})."
+    else:
+        transcript.note = (
+            f"The voice check marked {marked} line{'' if marked == 1 else 's'} with (?)."
+            if marked else "The voice check found nothing to question.")
     return transcript
 
 

@@ -31,6 +31,12 @@ VOCABULARY = "vocabulary.txt"
 # Mistral wants 3 to 15 seconds. Leave a little room at both ends.
 CLIP_MIN, CLIP_MAX = 3.5, 14.0
 
+# When a clip has to be pieced together, nothing shorter than this goes in
+SHORTEST_BIT = 0.8
+
+FULL = (f"A group holds {MAX_REFERENCES} voices, which is as many as Mistral takes. "
+        "Move one out of its folder, or start another group.")
+
 
 @dataclass
 class VoiceGroup:
@@ -83,8 +89,8 @@ def load_group(name: str) -> VoiceGroup:
     return group
 
 
-def best_stretch(segments: list[dict], speaker: str) -> audio.Piece | None:
-    """The longest stretch where one person talks without interruption."""
+def _clean_turns(segments: list[dict], speaker: str) -> list[audio.Piece]:
+    """Every stretch where this person talks and nobody else does."""
     turns: list[list] = []
     for seg in sorted(segments, key=lambda s: s.get("start") or 0.0):
         start, end = seg.get("start") or 0.0, seg.get("end") or 0.0
@@ -99,29 +105,55 @@ def best_stretch(segments: list[dict], speaker: str) -> audio.Piece | None:
         else:
             turns.append([start, end, who, len(text.split())])
 
-    best, best_score = None, 0.0
+    clean = []
     for i, (start, end, who, words) in enumerate(turns):
         if who != speaker:
             continue
         # Someone talking over the clip would muddy it
         if any(t[0] < end and t[1] > start for j, t in enumerate(turns) if j != i):
             continue
-        length = end - start
-        if length < CLIP_MIN or words / length < 1.2:   # mostly silence
-            continue
-        score = min(length, CLIP_MAX)
-        if score > best_score:
-            stop = min(end, start + CLIP_MAX)
-            best, best_score = audio.Piece(start, stop), score
+        if words / (end - start) >= 1.2:        # or else it's mostly silence
+            clean.append(audio.Piece(start, end))
+    return clean
+
+
+def best_stretch(segments: list[dict], speaker: str) -> audio.Piece | None:
+    """The longest stretch where one person talks without interruption."""
+    best = None
+    for turn in _clean_turns(segments, speaker):
+        turn = audio.Piece(turn.start, min(turn.end, turn.start + CLIP_MAX))
+        length = turn.end - turn.start
+        if length >= CLIP_MIN and (best is None or length > best.end - best.start):
+            best = turn
     return best
 
 
-def cut_clip(recording: str, piece: audio.Piece) -> bytes:
+def short_stretches(segments: list[dict], speaker: str) -> list[audio.Piece]:
+    """Several short stretches of someone who never talks for long.
+
+    Longest first until there's enough for a clip, then back in order of time.
+    Empty if it never adds up to enough.
+    """
+    chosen, total = [], 0.0
+    turns = _clean_turns(segments, speaker)
+    for turn in sorted(turns, key=lambda t: t.start - t.end):
+        length = turn.end - turn.start
+        if length < SHORTEST_BIT or total >= CLIP_MIN:
+            break
+        chosen.append(turn)
+        total += length
+    return sorted(chosen, key=lambda t: t.start) if total >= CLIP_MIN else []
+
+
+def cut_clip(recording: str, piece: audio.Piece | list[audio.Piece]) -> bytes:
     """Lift a few seconds out of a recording as a voice clip."""
     handle, path = tempfile.mkstemp(suffix=".wav", prefix="neotranscribe_")
     os.close(handle)
     try:
-        audio.cut(recording, piece, path, lossless=True)
+        if isinstance(piece, list):
+            audio.join(recording, piece, path)
+        else:
+            audio.cut(recording, piece, path, lossless=True)
         return Path(path).read_bytes()
     finally:
         os.unlink(path)
@@ -134,7 +166,8 @@ def remember(recording: str, segments: list[dict], names: dict[str, str],
     names: speaker ID -> the name to save them under.
     Returns (saved, skipped). A voice that's already saved is left alone,
     since a clip someone picked by hand beats one picked here; so is anyone
-    who never speaks long enough to get a clean clip.
+    who never speaks long enough to get a clean clip, and anyone past the
+    eighth voice, since a group with nine in it can't be used at all.
     """
     group = safe_name(group)
     if not group:
@@ -147,7 +180,8 @@ def remember(recording: str, segments: list[dict], names: dict[str, str],
     for speaker, name in names.items():
         name = safe_name(name)
         piece = best_stretch(segments, speaker) if name else None
-        if not name or name.casefold() in have or piece is None:
+        if (not name or name.casefold() in have or piece is None
+                or len(have) >= MAX_REFERENCES):
             skipped.append(name or speaker)
             continue
         (folder / f"{name}.wav").write_bytes(cut_clip(recording, piece))

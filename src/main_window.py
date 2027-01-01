@@ -28,17 +28,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import voices
+from . import audio, job, voices
+from .api_client import MAX_REFERENCES, PRICE_PER_MINUTE
 from .audio import SUPPORTED_EXTENSIONS, AudioError
 from .config import get_api_key, load_config, output_dir, save_config, set_api_key, voices_dir
 from .transcript import Transcript
 from .worker import TranscriptionWorker
 
 AUDIO_FILTER = (
-    "Audio files (" + " ".join(f"*{e}" for e in sorted(SUPPORTED_EXTENSIONS))
+    "Recordings (" + " ".join(f"*{e}" for e in sorted(SUPPORTED_EXTENSIONS))
     + ");;All files (*)"
 )
-FORMATS = "Supported: MP3, WAV, M4A, FLAC, OGG"
+FORMATS = "MP3, WAV, M4A, FLAC, OGG, Opus, or a video"
 
 # Wrong key, or no credit: every other file in a queue would fail the same way
 STOP_THE_QUEUE = {401, 402}
@@ -116,6 +117,7 @@ class MainWindow(QMainWindow):
         self._selected_file: str | None = None
         self._transcribed_file: str | None = None
         self._transcript: Transcript | None = None
+        self._finished: dict[str, Transcript] = {}    # the batch's, by path
         self._speaker_inputs: dict[str, QLineEdit] = {}
         self._worker: TranscriptionWorker | None = None
         self._closing = False
@@ -146,6 +148,16 @@ class MainWindow(QMainWindow):
             item = QAction(label, self)
             item.triggered.connect(lambda _=False, run=action: run())
             settings.addAction(item)
+        recording = self.menuBar().addMenu("&Recording")
+        self._recording_actions = []
+        for label, action in (
+            ("Transcribe Again From &Scratch...", self._start_fresh),
+            ("&Forget This Recording...", self._forget),
+        ):
+            item = QAction(label, self)
+            item.triggered.connect(lambda _=False, run=action: run())
+            recording.addAction(item)
+            self._recording_actions.append(item)
 
     def _build_ui(self):
         central = QWidget()
@@ -202,6 +214,9 @@ class MainWindow(QMainWindow):
         queue_layout = QVBoxLayout(self._queue_group)
         self._queue_list = QListWidget()
         self._queue_list.setMaximumHeight(130)
+        self._queue_list.setToolTip("Double-click a finished file to open its transcript.")
+        self._queue_list.itemDoubleClicked.connect(
+            lambda item: self._open_finished(self._queue_list.row(item)))
         queue_layout.addWidget(self._queue_list)
         queue_row = QHBoxLayout()
         self._queue_progress = QProgressBar()
@@ -248,6 +263,12 @@ class MainWindow(QMainWindow):
         # Export
         export_row = QHBoxLayout()
         export_row.addStretch()
+        self._recheck_btn = QPushButton("Double-Check This Transcript")
+        self._recheck_btn.setToolTip(
+            "Listen again on this computer and mark the lines that sound like someone\n"
+            "else. Free, and it keeps the names you've typed.")
+        self._recheck_btn.clicked.connect(self._double_check)
+        export_row.addWidget(self._recheck_btn)
         self._export_btn = QPushButton("Export Transcript...")
         self._export_btn.clicked.connect(self._export)
         export_row.addWidget(self._export_btn)
@@ -271,6 +292,9 @@ class MainWindow(QMainWindow):
         self._file_label.setVisible(not several)
         has_result = self._transcript is not None and not busy and not several
         self._export_btn.setEnabled(has_result)
+        self._recheck_btn.setEnabled(has_result)
+        for action in self._recording_actions:
+            action.setEnabled(not busy and not several and self._selected_file is not None)
         self._speaker_group.setVisible(has_result and bool(self._speaker_inputs))
 
     def _set_status(self, text: str):
@@ -343,16 +367,22 @@ class MainWindow(QMainWindow):
         self._voices_chosen(0)
         text = f"Saved to '{group}': {', '.join(saved) or 'nobody new'}."
         if skipped:
-            text += ("\n\nLeft out, because they're already saved or never talk long "
-                     f"enough for a clean clip: {', '.join(skipped)}.")
+            text += ("\n\nLeft out, because they're already saved, never talk long enough "
+                     f"for a clean clip, or there's no room (a group holds {MAX_REFERENCES}): "
+                     f"{', '.join(skipped)}.")
         QMessageBox.information(self, "Voices", text)
 
     # ── Choosing files ────────────────────────────────────────────────
 
     def _mode_changed(self, several: bool):
         self._drop_zone.setText(
-            f"Drop {'audio files' if several else 'an audio file'} here\n\n{FORMATS}")
+            f"Drop {'recordings' if several else 'a recording'} here\n\n{FORMATS}")
+        # What's on screen has to be what the names and Export belong to
+        self._show_transcript(None if several else self._transcript)
         self._update_controls()
+
+    def _show_transcript(self, transcript: Transcript | None):
+        self._view.setPlainText(transcript.format_transcript() if transcript else "")
 
     def _browse(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Choose audio", "", AUDIO_FILTER)
@@ -380,6 +410,7 @@ class MainWindow(QMainWindow):
     def _clear_queue(self):
         self._queue.clear()
         self._queue_failed.clear()
+        self._finished.clear()
         self._queue_list.clear()
         self._queue_progress.setValue(0)
         self._update_controls()
@@ -389,9 +420,13 @@ class MainWindow(QMainWindow):
     def _start(self):
         if self._worker is not None or not (get_api_key() or self._prompt_api_key()):
             return
+        paths = self._queue if self._queue_mode.isChecked() else [self._selected_file]
+        if not self._ok_to_pay_again(paths):
+            return
         if self._queue_mode.isChecked():
             self._queue_failed.clear()
             self._queue_saved = 0
+            self._finished.clear()
             self._queue_progress.setMaximum(len(self._queue))
             self._queue_progress.setValue(0)
             for i, path in enumerate(self._queue):
@@ -403,10 +438,90 @@ class MainWindow(QMainWindow):
             self._view.clear()
             self._run(self._selected_file)
 
-    def _run(self, path: str):
+    def _ok_to_pay_again(self, paths: list[str], fresh: bool = False) -> bool:
+        """Ask first if some of this has been paid for already.
+
+        Different voices make it a different job, which is easy to walk into:
+        saving the voices from a recording switches to them.
+        """
+        again = list(paths)
+        if not fresh:
+            try:
+                name = self._voices_box.currentData()
+                group = voices.load_group(name) if name else None
+                again = [p for p in paths
+                         if job.was_paid_for(p) and not job.is_finished(p, group)]
+            except (AudioError, OSError, ValueError):
+                return True      # the job will say what's wrong better than this can
+        if not again:
+            return True
+        try:
+            minutes = sum(audio.duration(p) for p in again) / 60
+            cost = f"about ${max(0.01, minutes * PRICE_PER_MINUTE):.2f}"
+        except (AudioError, OSError):
+            cost = "the same as the first time"
+        names = ", ".join(Path(p).name for p in again)
+        if fresh:
+            text = f"Transcribe {names} again from the start? That costs {cost}."
+        else:
+            text = (f"{names} was transcribed before, but not with these voices, so this is "
+                    f"a new job and costs {cost}.\n\nTo check who's talking in a transcript "
+                    "you already have, Double-Check This Transcript is free.\n\nGo ahead?")
+        return QMessageBox.question(
+            self, "This costs money", text) == QMessageBox.StandardButton.Yes
+
+    def _start_fresh(self):
+        if (self._worker is None and self._selected_file
+                and (get_api_key() or self._prompt_api_key())
+                and self._ok_to_pay_again([self._selected_file], fresh=True)):
+            self._transcript = None
+            self._view.clear()
+            self._run(self._selected_file, fresh=True)
+
+    def _forget(self):
+        if self._worker is not None or not self._selected_file:
+            return
+        name = Path(self._selected_file).name
+        if QMessageBox.question(
+                self, "Forget this recording",
+                f"Delete what NeoTranscribe has saved about {name}? Transcripts you've "
+                "exported stay where they are. Transcribing it again will cost the "
+                "same as the first time.") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            count = job.forget(self._selected_file)
+        except OSError as e:
+            QMessageBox.warning(self, "Couldn't delete it all", str(e))
+            return
+        if self._transcribed_file == self._selected_file:
+            self._transcript = self._transcribed_file = None
+            self._speaker_inputs.clear()
+            self._view.clear()
+        self._set_status(f"Forgot {name}." if count else f"Nothing was saved about {name}.")
+        self._update_controls()
+
+    def _double_check(self):
+        if self._worker is None and self._transcript is not None:
+            self._keep_names()
+            self._run(self._transcribed_file, transcript=self._transcript)
+
+    def _open_finished(self, row: int):
+        """Bring one of a batch's transcripts back, to name people or export it."""
+        transcript = self._finished.get(self._queue[row])
+        if self._worker is not None or transcript is None:
+            return
+        self._transcript = transcript
+        self._transcribed_file = self._selected_file = self._queue[row]
+        self._file_label.setText(
+            f"{Path(self._selected_file).name}  ({_size(self._selected_file)})")
+        self._show_speakers()
+        self._queue_mode.setChecked(False)
+        self._set_status(transcript.note)
+
+    def _run(self, path: str, fresh: bool = False, transcript: Transcript | None = None):
         worker = TranscriptionWorker(
             path, get_api_key(), self._voices_box.currentData() or "",
-            self._check_box.isChecked(), self)
+            self._check_box.isChecked(), self, fresh=fresh, transcript=transcript)
         worker.progress.connect(self._on_progress)
         worker.done.connect(self._on_done)
         worker.error.connect(self._on_error)
@@ -448,6 +563,7 @@ class MainWindow(QMainWindow):
             marked = len(transcript.doubts())
             self._mark_queue(f"done, {marked} to check" if marked else "done")
             self._queue_saved += 1
+            self._finished[path] = transcript
         self._advance_queue()
 
     def _on_error(self, message: str, status: int):
@@ -514,14 +630,25 @@ class MainWindow(QMainWindow):
             name = self._transcript.get_display_name(sid)
             box = QLineEdit(name)
             box.returnPressed.connect(self._apply_names)
+            box.editingFinished.connect(self._keep_names)
             self._speaker_grid.addWidget(QLabel(f"{name}:"), row, 0)
             self._speaker_grid.addWidget(box, row, 1)
             self._speaker_inputs[sid] = box
 
-    def _apply_names(self):
+    def _keep_names(self):
+        """Save the names as they're typed, so closing the window is safe."""
+        if self._transcript is None:
+            return
         for sid, box in self._speaker_inputs.items():
             if box.text().strip():
                 self._transcript.set_display_name(sid, box.text().strip())
+        try:
+            job.save_names(self._transcript)
+        except OSError:
+            pass        # they're still in the window
+
+    def _apply_names(self):
+        self._keep_names()
         self._view.setPlainText(self._transcript.format_transcript())
         self._set_status("Names updated.")
 
@@ -550,6 +677,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._worker is None:
+            self._keep_names()
             event.accept()
             return
         if self._closing:

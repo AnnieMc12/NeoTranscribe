@@ -56,8 +56,11 @@ def load_config() -> dict:
 def save_config(config: dict) -> None:
     folder = _config_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    with open(folder / "config.json", "w", encoding="utf-8") as f:
+    path = folder / "config.json"
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
+    if os.name == "posix":
+        path.chmod(0o600)       # the API key is in there
 
 
 def get_api_key() -> str:
